@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\HealthController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -19,6 +20,7 @@ Route::get('/', function () {
         'status' => 'healthy',
         'api_version' => '1.0.0',
         'endpoints' => [
+            'health' => '/api/health',
             'auth' => '/api/auth',
             'dashboard' => '/api/dashboard',
             'projects' => '/api/projects',
@@ -27,3 +29,5 @@ Route::get('/', function () {
         ],
     ]);
 })->name('api.status');
+
+Route::get('/health', HealthController::class)->name('web.health');

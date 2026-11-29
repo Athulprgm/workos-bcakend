@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\GithubLinkController;
 use App\Http\Controllers\Api\GithubWebhookController;
 use App\Http\Controllers\Api\GoogleOAuthController;
 use App\Http\Controllers\Api\GoogleSheetConnectionController;
+use App\Http\Controllers\Api\HealthController;
 use App\Http\Controllers\Api\JujuAssistantController;
 use App\Http\Controllers\Api\ProjectController;
 use App\Http\Controllers\Api\TagController;
@@ -21,6 +22,9 @@ use App\Http\Controllers\Api\WorkLogController;
 use App\Http\Controllers\Api\WorkReportController;
 use App\Http\Controllers\Api\WorkspaceController;
 use Illuminate\Support\Facades\Route;
+
+// Public health check endpoint
+Route::get('health', HealthController::class)->name('health');
 
 // Public GitHub callback and webhook endpoints
 Route::get('github/callback', [GithubController::class, 'callback'])->name('github.callback');
