@@ -1,0 +1,104 @@
+name: Deploy WorkOS API to Hostinger
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: production
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy to Hostinger via SSH
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          port: ${{ secrets.PORT }}
+          timeout: 120s
+          command_timeout: 20m
+          script: |
+            set -e
+
+            source ~/.bashrc 2>/dev/null || source ~/.profile 2>/dev/null || true
+            export PATH="$HOME/.nvm/versions/node/$(ls $HOME/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+
+            export RAYON_NUM_THREADS=1
+            export UV_THREADPOOL_SIZE=1
+            export NODE_OPTIONS="--max-old-space-size=2048"
+
+            APP="/home/u466830731/apps/workosapi.athul.online"
+            WEB="/home/u466830731/domains/athul.online/public_html/workosapi"
+
+            echo "===== Starting WorkOS API Deployment (workosapi.athul.online) ====="
+
+            mkdir -p "$APP"
+            mkdir -p "$WEB"
+
+            # GitHub access from the server. By default git uses the server's own SSH
+            # key, whose GitHub account must have access to this repo. If a dedicated
+            # read-only deploy key exists at ~/.ssh/workos_deploy, it is used instead
+            # for this checkout only (other sites on the account are unaffected).
+            DEPLOY_KEY="$HOME/.ssh/workos_deploy"
+            if [ -f "$DEPLOY_KEY" ]; then
+              echo "Using dedicated deploy key $DEPLOY_KEY"
+              GIT_SSH="ssh -i $DEPLOY_KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+            else
+              echo "Using the server's default SSH key for GitHub"
+              GIT_SSH="ssh -o StrictHostKeyChecking=accept-new"
+            fi
+            GITHUB_ACCESS_HELP="The server cannot read Athulprgm/workos-bcakend on GitHub. On the server, 'ssh -T git@github.com' shows which account the key belongs to: that account must be a collaborator on the repo (invitation accepted), or add a read-only deploy key at $DEPLOY_KEY."
+
+            git config --global --add safe.directory "$APP" || true
+            if [ ! -d "$APP/.git" ]; then
+              echo "Repository not found at $APP. Cloning..."
+              git clone -c core.sshCommand="$GIT_SSH" git@github.com:Athulprgm/workos-bcakend.git "$APP" || { echo "ERROR: $GITHUB_ACCESS_HELP"; exit 1; }
+              cd "$APP"
+            else
+              cd "$APP"
+              git config core.sshCommand "$GIT_SSH"
+              echo "Fetching latest code from origin/main..."
+              git fetch origin || { echo "ERROR: $GITHUB_ACCESS_HELP"; exit 1; }
+              git reset --hard origin/main
+            fi
+
+            echo "Installing Composer dependencies..."
+            composer install \
+              --no-dev \
+              --prefer-dist \
+              --optimize-autoloader \
+              --no-interaction
+
+            if [ -f package.json ] && grep -q '"build"' package.json; then
+              echo "Installing Node dependencies..."
+              npm ci || npm install
+
+              echo "Building production assets..."
+              npm run build
+            fi
+
+            echo "Running database migrations..."
+            php artisan migrate --force
+
+            echo "Optimizing Laravel cache..."
+            php artisan config:clear
+            php artisan cache:clear
+            php artisan optimize
+
+            echo "Syncing public assets to web directory..."
+            rsync -av --delete --exclude='.well-known' public/ "$WEB/"
+
+            echo "Deploying Hostinger index.php entrypoint..."
+            cp deploy/hostinger/index.php "$WEB/index.php"
+            touch "$WEB/index.php" 2>/dev/null || true
+            touch "$WEB/.htaccess" 2>/dev/null || true
+
+            echo "===== WorkOS API Deployment Completed Successfully! ====="
