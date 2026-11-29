@@ -6,6 +6,8 @@ use App\Models\Bug;
 use App\Models\Project;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Testing\TestResponse;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -95,12 +97,28 @@ class TesterAccessTest extends TestCase
         $bugId = $this->tester($token, 'POST', '/api/testing/bugs', [
             'project_id' => $project->id,
             'title' => 'Tester reported bug',
+            'module' => 'Login',
+            'status' => 'not_fixed',
             'priority' => 'high',
         ])->assertCreated()
             ->assertJsonPath('data.created_by.name', 'Tess Tester')
+            ->assertJsonPath('data.module', 'Login')
+            ->assertJsonPath('data.status', 'not_fixed')
             ->json('data.id');
 
         $this->tester($token, 'GET', '/api/testing/bugs/'.$bugId)->assertOk();
+
+        Storage::fake('local');
+        $this->post('/api/testing/bugs/'.$bugId, [
+            '_method' => 'PATCH',
+            'status' => 'reopen',
+            'screenshot' => UploadedFile::fake()->image('tester-shot.png', 400, 300),
+        ], [
+            'Authorization' => 'Bearer '.$token,
+            'Accept' => 'application/json',
+        ])->assertOk()
+            ->assertJsonPath('data.status', 'reopen')
+            ->assertJsonPath('data.has_screenshot', true);
 
         $this->tester($token, 'POST', '/api/testing/bugs', [
             'project_id' => $restrictedProject->id,

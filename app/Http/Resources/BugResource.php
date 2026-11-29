@@ -27,6 +27,7 @@ class BugResource extends JsonResource
                 'name' => $this->project->name,
             ]),
             'title' => $this->title,
+            'module' => $this->module,
             'details' => $this->details,
             'priority' => $this->priority?->value,
             'status' => $this->status?->value,
@@ -42,6 +43,8 @@ class BugResource extends JsonResource
                 'name' => $this->creator->name,
             ] : null),
             'testing_notes' => $this->testing_notes,
+            'screenshot_url' => $this->screenshotUrl(),
+            'has_screenshot' => (bool) $this->screenshot_path,
             'validated' => (bool) $this->validated,
             'validated_by' => $this->whenLoaded('validator', fn () => $this->validator ? [
                 'id' => $this->validator->id,

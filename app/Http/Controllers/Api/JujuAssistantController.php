@@ -49,46 +49,8 @@ class JujuAssistantController extends Controller
             return response()->json(['error' => 'Gemini API key not configured'], 503);
         }
 
-        // ── 1. Try ephemeral token API (production path) ──────────────────────
-        try {
-            $response = Http::withoutVerifying()
-                ->timeout(10)
-                ->withHeaders([
-                    'x-goog-api-key' => $apiKey,
-                    'Content-Type'   => 'application/json',
-                ])
-                ->post('https://generativelanguage.googleapis.com/v1beta/ephemeral-tokens', [
-                    'config' => [
-                        'model'  => "models/{$liveModel}",
-                        'config' => ['response_modalities' => ['AUDIO']],
-                        'ttl'    => '3600s',
-                    ],
-                ]);
-
-            if ($response->successful()) {
-                $data  = $response->json();
-                $token = $data['name'] ?? $data['token'] ?? null;
-
-                if ($token) {
-                    $result = [
-                        'token'      => $token,
-                        'expires_at' => $data['expireTime'] ?? null,
-                        'model'      => $liveModel,
-                        'mode'       => 'ephemeral',
-                    ];
-                    Cache::put($cacheKey, $result, now()->addMinutes(55));
-                    return response()->json($result);
-                }
-            }
-
-            Log::info('Gemini ephemeral token API unavailable (HTTP ' . $response->status() . '), falling back to direct key');
-        } catch (\Throwable $e) {
-            Log::info('Gemini ephemeral token exception, falling back to direct key: ' . $e->getMessage());
-        }
-
-        // ── 2. Fallback: return the API key directly ───────────────────────────
-        // The route is authenticated (Bearer JWT), so only this user's session gets it.
-        // Cache for 30 min to reduce token endpoint calls.
+        // The route is authenticated (Bearer JWT), so only this user's session gets the key.
+        // Cache for 25 min to reduce token endpoint round-trips.
         $result = [
             'token'      => $apiKey,
             'expires_at' => now()->addMinutes(30)->toIso8601String(),
@@ -1522,6 +1484,14 @@ class JujuAssistantController extends Controller
                     'last_tasks' => $overdue->map(fn ($t) => ['id' => $t->id, 'title' => $t->title, 'priority' => $t->priority->value, 'status' => $t->status->value])->all(),
                 ],
             ]);
+        }
+
+        // -------------------------------------------------------------
+        // 18.5 FAST DETERMINISTIC WORKSPACE SUMMARY & PROJECT STATUS
+        // (Prevents live voice tool calls from blocking on LLM timeouts)
+        // -------------------------------------------------------------
+        if (Str::contains($lower, ['workspace summary', 'project status', 'executive breakdown'])) {
+            return $this->generateExecutiveInsights($user, $workspace, $message);
         }
 
         // -------------------------------------------------------------

@@ -16,9 +16,12 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+use Throwable;
 
 class BugController extends Controller
 {
@@ -106,6 +109,8 @@ class BugController extends Controller
                 'active' => (int) (clone $query)->whereIn('status', [
                     BugStatus::Open->value,
                     BugStatus::InProgress->value,
+                    BugStatus::NotFixed->value,
+                    BugStatus::Reopen->value,
                     BugStatus::Retesting->value,
                 ])->count(),
                 'validated' => (int) (clone $query)->where('validated', true)->count(),
@@ -123,6 +128,7 @@ class BugController extends Controller
         $data = $request->validate([
             'project_id' => ['required', 'integer', 'exists:projects,id'],
             'title' => ['required', 'string', 'max:255'],
+            'module' => ['nullable', 'string', 'max:120'],
             'details' => ['nullable', 'string', 'max:20000'],
             'priority' => ['nullable', Rule::enum(BugPriority::class)],
             'status' => ['nullable', Rule::enum(BugStatus::class)],
@@ -130,53 +136,70 @@ class BugController extends Controller
             'tester_name' => ['nullable', 'string', 'max:255'],
             'testing_notes' => ['nullable', 'string', 'max:20000'],
             'validated' => ['nullable', 'boolean'],
+            'screenshot' => ['nullable', 'file', 'image', 'mimes:png,jpg,jpeg,webp,gif', 'max:5120'],
         ]);
 
         $user = $request->user();
         $project = $this->resolveProject($user, (int) $data['project_id']);
+        $module = isset($data['module']) && trim((string) $data['module']) !== ''
+            ? trim((string) $data['module'])
+            : null;
+        $screenshotPath = $request->hasFile('screenshot')
+            ? $request->file('screenshot')->store('bug-screenshots', 'local')
+            : null;
 
-        $bug = DB::transaction(function () use ($data, $project, $user): Bug {
-            // Lock the project row so concurrent reporters cannot allocate the
-            // same sequence number.
-            Project::query()->whereKey($project->id)->lockForUpdate()->first();
+        try {
+            $bug = DB::transaction(function () use ($data, $project, $user, $module, $screenshotPath): Bug {
+                // Lock the project row so concurrent reporters cannot allocate the
+                // same sequence number.
+                Project::query()->whereKey($project->id)->lockForUpdate()->first();
 
-            $testerId = $data['tester_id'] ?? ($user->isTester() ? $user->id : null);
+                $testerId = $data['tester_id'] ?? ($user->isTester() ? $user->id : null);
 
-            if ($testerId !== null) {
-                $tester = User::find($testerId);
+                if ($testerId !== null) {
+                    $tester = User::find($testerId);
 
-                if (! $tester || $tester->role !== 'tester') {
-                    throw ValidationException::withMessages([
-                        'tester_id' => 'Select a valid tester account.',
-                    ]);
+                    if (! $tester || $tester->role !== 'tester') {
+                        throw ValidationException::withMessages([
+                            'tester_id' => 'Select a valid tester account.',
+                        ]);
+                    }
                 }
+
+                $validated = (bool) ($data['validated'] ?? false);
+
+                $bug = Bug::create([
+                    'workspace_id' => $project->workspace_id,
+                    'project_id' => $project->id,
+                    'number' => Bug::nextNumberFor($project),
+                    'title' => $data['title'],
+                    'module' => $module,
+                    'details' => $data['details'] ?? null,
+                    'priority' => $data['priority'] ?? BugPriority::Medium->value,
+                    'status' => $data['status'] ?? BugStatus::Open->value,
+                    'tester_id' => $testerId,
+                    'tester_name' => $data['tester_name'] ?? null,
+                    'created_by' => $user->id,
+                    'testing_notes' => $data['testing_notes'] ?? null,
+                    'screenshot_path' => $screenshotPath,
+                    'validated' => $validated,
+                    'validated_by' => $validated ? $user->id : null,
+                    'validated_at' => $validated ? now() : null,
+                    'source' => 'manual',
+                ]);
+
+                $bug->sync_hash = $bug->syncHash();
+                $bug->save();
+
+                return $bug;
+            });
+        } catch (Throwable $exception) {
+            if ($screenshotPath) {
+                Storage::disk('local')->delete($screenshotPath);
             }
 
-            $validated = (bool) ($data['validated'] ?? false);
-
-            $bug = Bug::create([
-                'workspace_id' => $project->workspace_id,
-                'project_id' => $project->id,
-                'number' => Bug::nextNumberFor($project),
-                'title' => $data['title'],
-                'details' => $data['details'] ?? null,
-                'priority' => $data['priority'] ?? BugPriority::Medium->value,
-                'status' => $data['status'] ?? BugStatus::Open->value,
-                'tester_id' => $testerId,
-                'tester_name' => $data['tester_name'] ?? null,
-                'created_by' => $user->id,
-                'testing_notes' => $data['testing_notes'] ?? null,
-                'validated' => $validated,
-                'validated_by' => $validated ? $user->id : null,
-                'validated_at' => $validated ? now() : null,
-                'source' => 'manual',
-            ]);
-
-            $bug->sync_hash = $bug->syncHash();
-            $bug->save();
-
-            return $bug;
-        });
+            throw $exception;
+        }
 
         $bug = $bug->load(['project', 'tester', 'creator', 'validator', 'githubLinks']);
 
@@ -201,6 +224,7 @@ class BugController extends Controller
         $data = $request->validate([
             'project_id' => ['sometimes', 'integer', 'exists:projects,id'],
             'title' => ['sometimes', 'required', 'string', 'max:255'],
+            'module' => ['sometimes', 'nullable', 'string', 'max:120'],
             'details' => ['sometimes', 'nullable', 'string', 'max:20000'],
             'priority' => ['sometimes', Rule::enum(BugPriority::class)],
             'status' => ['sometimes', Rule::enum(BugStatus::class)],
@@ -208,6 +232,8 @@ class BugController extends Controller
             'tester_name' => ['sometimes', 'nullable', 'string', 'max:255'],
             'testing_notes' => ['sometimes', 'nullable', 'string', 'max:20000'],
             'validated' => ['sometimes', 'boolean'],
+            'screenshot' => ['sometimes', 'nullable', 'file', 'image', 'mimes:png,jpg,jpeg,webp,gif', 'max:5120'],
+            'remove_screenshot' => ['sometimes', 'boolean'],
         ]);
 
         $user = $request->user();
@@ -216,6 +242,7 @@ class BugController extends Controller
         $previousPriority = $bug->priority;
         $previousTesterId = $bug->tester_id;
         $previousValidated = (bool) $bug->validated;
+        $oldScreenshotPath = $bug->screenshot_path;
 
         if (array_key_exists('project_id', $data)) {
             $project = $this->resolveProject($user, (int) $data['project_id']);
@@ -232,22 +259,50 @@ class BugController extends Controller
             }
         }
 
+        if (array_key_exists('module', $data)) {
+            $data['module'] = $data['module'] !== null && trim((string) $data['module']) !== ''
+                ? trim((string) $data['module'])
+                : null;
+        }
+
         if (array_key_exists('validated', $data)) {
             $data['validated_by'] = $data['validated'] ? $user->id : null;
             $data['validated_at'] = $data['validated'] ? now() : null;
         }
 
+        $newScreenshotPath = null;
+        if ($request->hasFile('screenshot')) {
+            $newScreenshotPath = $request->file('screenshot')->store('bug-screenshots', 'local');
+            $data['screenshot_path'] = $newScreenshotPath;
+        } elseif (! empty($data['remove_screenshot'])) {
+            $data['screenshot_path'] = null;
+        }
+
+        unset($data['screenshot'], $data['remove_screenshot']);
+
         $oldStatus = $previousStatus?->value;
 
-        $bug->update($data);
-        $bug->sync_hash = $bug->syncHash();
-        $bug->save();
-
-        // A status transition is appended to the task-style activity trail so
-        // sync consumers can tell local edits from untouched rows.
-        if ($oldStatus !== $bug->status?->value) {
-            $bug->external_updated_at = now();
+        try {
+            $bug->update($data);
+            $bug->sync_hash = $bug->syncHash();
             $bug->save();
+
+            // A status transition is appended to the task-style activity trail so
+            // sync consumers can tell local edits from untouched rows.
+            if ($oldStatus !== $bug->status?->value) {
+                $bug->external_updated_at = now();
+                $bug->save();
+            }
+        } catch (Throwable $exception) {
+            if ($newScreenshotPath) {
+                Storage::disk('local')->delete($newScreenshotPath);
+            }
+
+            throw $exception;
+        }
+
+        if (array_key_exists('screenshot_path', $data) && $oldScreenshotPath && $oldScreenshotPath !== $bug->screenshot_path) {
+            Storage::disk('local')->delete($oldScreenshotPath);
         }
 
         $bug = $bug->load(['project', 'tester', 'creator', 'validator', 'githubLinks']);
@@ -269,6 +324,8 @@ class BugController extends Controller
         if ($changes !== []) {
             $heading = match ($bug->status) {
                 BugStatus::Fixed => '✅ Bug fixed',
+                BugStatus::NotFixed => '⚠️ Bug not fixed',
+                BugStatus::Reopen => '🔁 Bug reopened',
                 BugStatus::Closed => '🔒 Bug closed',
                 default => '🔄 Bug updated',
             };
@@ -283,9 +340,29 @@ class BugController extends Controller
     {
         $this->authorize('delete', $bug);
 
+        $screenshotPath = $bug->screenshot_path;
+
         $bug->delete();
 
+        if ($screenshotPath) {
+            Storage::disk('local')->delete($screenshotPath);
+        }
+
         return response()->noContent();
+    }
+
+    /**
+     * Serve an uploaded bug screenshot via a signed relative URL.
+     */
+    public function screenshot(Bug $bug): StreamedResponse
+    {
+        if (! $bug->screenshot_path || ! Storage::disk('local')->exists($bug->screenshot_path)) {
+            abort(404);
+        }
+
+        return Storage::disk('local')->response($bug->screenshot_path, null, [
+            'Cache-Control' => 'private, max-age=3600',
+        ]);
     }
 
     /**
@@ -327,6 +404,7 @@ class BugController extends Controller
         $fields = $extra + [
             'Bug' => $bug->reference().' - '.$bug->title,
             'Project' => $bug->project?->name,
+            'Module' => $bug->module,
             'Status' => Str::headline($bug->status->value),
             'Priority' => Str::headline($bug->priority->value),
             'Tester' => $bug->displayTesterName(),
@@ -364,6 +442,7 @@ class BugController extends Controller
         if ($term) {
             $query->where(function (Builder $inner) use ($term): void {
                 $inner->where('title', 'like', "%{$term}%")
+                    ->orWhere('module', 'like', "%{$term}%")
                     ->orWhere('details', 'like', "%{$term}%")
                     ->orWhere('testing_notes', 'like', "%{$term}%")
                     ->orWhere('tester_name', 'like', "%{$term}%")

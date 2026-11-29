@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Str;
 
 class Bug extends Model
@@ -18,6 +19,7 @@ class Bug extends Model
         'project_id',
         'number',
         'title',
+        'module',
         'details',
         'priority',
         'status',
@@ -25,6 +27,7 @@ class Bug extends Model
         'tester_name',
         'created_by',
         'testing_notes',
+        'screenshot_path',
         'validated',
         'validated_by',
         'validated_at',
@@ -105,6 +108,23 @@ class Bug extends Model
     public function displayTesterName(): ?string
     {
         return $this->tester_name ?: $this->tester?->name;
+    }
+
+    /**
+     * Signed relative URL for viewing the bug's optional screenshot.
+     */
+    public function screenshotUrl(): ?string
+    {
+        if (! $this->screenshot_path) {
+            return null;
+        }
+
+        return URL::temporarySignedRoute(
+            'testing.bugs.screenshot',
+            now()->addHours(6),
+            ['bug' => $this->id],
+            absolute: false,
+        );
     }
 
     /**

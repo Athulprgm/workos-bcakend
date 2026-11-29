@@ -158,6 +158,8 @@ class DashboardController extends Controller
                     'open' => $bugs()->where('status', 'open')->count(),
                     'in_progress' => $bugs()->where('status', 'in_progress')->count(),
                     'fixed' => $bugs()->where('status', 'fixed')->count(),
+                    'not_fixed' => $bugs()->where('status', 'not_fixed')->count(),
+                    'reopen' => $bugs()->where('status', 'reopen')->count(),
                     'retesting' => $bugs()->where('status', 'retesting')->count(),
                     'closed' => $bugs()->where('status', 'closed')->count(),
                     'critical' => $bugs()->where('priority', 'critical')->count(),

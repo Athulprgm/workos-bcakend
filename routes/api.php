@@ -36,6 +36,11 @@ Route::get('google/callback', [GoogleOAuthController::class, 'callback'])->name(
 Route::get('public/work-reports', [WorkReportController::class, 'publicIndex'])->name('work-reports.public-index');
 Route::get('public/work-reports/{token}', [WorkReportController::class, 'publicShow'])->name('work-reports.public-show');
 
+// Signed relative URL endpoint for viewing bug screenshots
+Route::get('testing/bugs/{bug}/screenshot', [BugController::class, 'screenshot'])
+    ->middleware('signed:relative')
+    ->name('testing.bugs.screenshot');
+
 Route::post('ai/tts', [JujuAssistantController::class, 'textToSpeech'])->name('ai.tts');
 
 Route::prefix('auth')->name('auth.')->group(function () {

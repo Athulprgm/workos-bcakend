@@ -6,6 +6,8 @@ use App\Models\Bug;
 use App\Models\Project;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
@@ -157,5 +159,128 @@ class BugTest extends TestCase
             'project_id' => $project->id,
             'title' => 'Not mine',
         ])->assertForbidden();
+    }
+
+    public function test_bug_supports_optional_module_screenshot_and_new_statuses(): void
+    {
+        Storage::fake('local');
+
+        $user = User::factory()->create();
+        $project = $this->projectFor($user);
+        Sanctum::actingAs($user);
+
+        // Both module and screenshot are optional.
+        $optionalBug = $this->postJson('/api/testing/bugs', [
+            'project_id' => $project->id,
+            'title' => 'Minimal bug report',
+            'status' => 'not_fixed',
+        ])->assertCreated()
+            ->assertJsonPath('data.module', null)
+            ->assertJsonPath('data.screenshot_url', null)
+            ->assertJsonPath('data.has_screenshot', false)
+            ->assertJsonPath('data.status', 'not_fixed')
+            ->json('data');
+
+        // Creating with module and screenshot via multipart upload.
+        $firstShot = UploadedFile::fake()->image('checkout-crash.png', 640, 480);
+
+        $created = $this->post('/api/testing/bugs', [
+            'project_id' => $project->id,
+            'title' => 'Payment button unresponsive',
+            'module' => 'Checkout',
+            'status' => 'reopen',
+            'priority' => 'high',
+            'validated' => '0',
+            'screenshot' => $firstShot,
+        ], ['Accept' => 'application/json'])->assertCreated()
+            ->assertJsonPath('data.module', 'Checkout')
+            ->assertJsonPath('data.status', 'reopen')
+            ->assertJsonPath('data.has_screenshot', true)
+            ->json('data');
+
+        $this->assertNotNull($created['screenshot_url']);
+
+        $bugModel = Bug::findOrFail($created['id']);
+        $firstPath = $bugModel->screenshot_path;
+        $this->assertNotNull($firstPath);
+        Storage::disk('local')->assertExists($firstPath);
+
+        // Signed screenshot URL serves the image, while unsigned access is denied.
+        $this->get($created['screenshot_url'])->assertOk();
+        $this->get('/api/testing/bugs/'.$created['id'].'/screenshot')->assertForbidden();
+
+        // Searching matches the optional module field too.
+        $this->getJson('/api/testing/bugs?search=Checkout')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $created['id']);
+
+        // Stats track not_fixed and reopen cleanly.
+        $this->getJson('/api/testing/bugs/stats')
+            ->assertOk()
+            ->assertJsonPath('data.by_status.not_fixed', 1)
+            ->assertJsonPath('data.by_status.reopen', 1)
+            ->assertJsonPath('data.active', 2);
+
+        // Replacing screenshot via POST + _method=PATCH removes old file.
+        $replacementShot = UploadedFile::fake()->image('checkout-retry.webp', 800, 600);
+
+        $this->post('/api/testing/bugs/'.$created['id'], [
+            '_method' => 'PATCH',
+            'module' => 'Payments',
+            'status' => 'fixed',
+            'screenshot' => $replacementShot,
+        ], ['Accept' => 'application/json'])->assertOk()
+            ->assertJsonPath('data.module', 'Payments')
+            ->assertJsonPath('data.status', 'fixed')
+            ->assertJsonPath('data.has_screenshot', true);
+
+        $secondPath = $bugModel->fresh()->screenshot_path;
+        $this->assertNotSame($firstPath, $secondPath);
+        Storage::disk('local')->assertMissing($firstPath);
+        Storage::disk('local')->assertExists($secondPath);
+
+        // Removing screenshot explicitly clears the path and deletes the file.
+        $this->patchJson('/api/testing/bugs/'.$created['id'], [
+            'status' => 'closed',
+            'remove_screenshot' => true,
+        ])->assertOk()
+            ->assertJsonPath('data.status', 'closed')
+            ->assertJsonPath('data.has_screenshot', false)
+            ->assertJsonPath('data.screenshot_url', null);
+
+        Storage::disk('local')->assertMissing($secondPath);
+
+        // Deleting a bug with a screenshot also removes the stored file.
+        $thirdShot = UploadedFile::fake()->image('final-shot.jpg', 320, 240);
+        $this->post('/api/testing/bugs/'.$optionalBug['id'], [
+            '_method' => 'PATCH',
+            'screenshot' => $thirdShot,
+        ], ['Accept' => 'application/json'])->assertOk();
+
+        $thirdPath = Bug::findOrFail($optionalBug['id'])->screenshot_path;
+        Storage::disk('local')->assertExists($thirdPath);
+
+        $this->deleteJson('/api/testing/bugs/'.$optionalBug['id'])->assertNoContent();
+        Storage::disk('local')->assertMissing($thirdPath);
+    }
+
+    public function test_invalid_screenshot_file_is_rejected(): void
+    {
+        Storage::fake('local');
+
+        $user = User::factory()->create();
+        $project = $this->projectFor($user);
+        Sanctum::actingAs($user);
+
+        $nonImage = UploadedFile::fake()->create('document.pdf', 100, 'application/pdf');
+
+        $this->post('/api/testing/bugs', [
+            'project_id' => $project->id,
+            'title' => 'Bad attachment',
+            'screenshot' => $nonImage,
+        ], ['Accept' => 'application/json'])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('screenshot');
     }
 }

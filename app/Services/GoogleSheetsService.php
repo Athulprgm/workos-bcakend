@@ -746,6 +746,8 @@ class GoogleSheetsService
         return match (true) {
             in_array($normalised, ['in progress', 'in_progress', 'inprogress', 'working', 'investigating'], true) => BugStatus::InProgress->value,
             in_array($normalised, ['fixed', 'resolved', 'done'], true) => BugStatus::Fixed->value,
+            in_array($normalised, ['not fixed', 'not_fixed', 'notfixed', 'no fixed', 'nofixed', 'unfixed'], true) => BugStatus::NotFixed->value,
+            in_array($normalised, ['reopen', 're-open', 'reopened', 're-opened'], true) => BugStatus::Reopen->value,
             in_array($normalised, ['retesting', 're-testing', 'retest', 'verifying', 'qa'], true) => BugStatus::Retesting->value,
             in_array($normalised, ['closed', 'verified', 'cancelled', 'canceled'], true) => BugStatus::Closed->value,
             default => BugStatus::Open->value,
