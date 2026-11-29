@@ -38,7 +38,7 @@ class BugController extends Controller
             'project_id' => ['nullable', 'integer'],
             'tester_id' => ['nullable', 'integer'],
             'validated' => ['nullable', 'boolean'],
-            'source' => ['nullable', Rule::in(['manual', 'google_sheets', 'github'])],
+            'source' => ['nullable', Rule::in(['manual', 'google_sheets', 'github', 'mailbox'])],
             'sort' => ['nullable', Rule::in(['created_at', 'updated_at', 'priority', 'status', 'number'])],
             'direction' => ['nullable', Rule::in(['asc', 'desc'])],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],

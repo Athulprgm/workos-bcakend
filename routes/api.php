@@ -11,6 +11,7 @@ use App\Http\Controllers\Api\GoogleOAuthController;
 use App\Http\Controllers\Api\GoogleSheetConnectionController;
 use App\Http\Controllers\Api\HealthController;
 use App\Http\Controllers\Api\JujuAssistantController;
+use App\Http\Controllers\Api\MailboxController;
 use App\Http\Controllers\Api\ProjectController;
 use App\Http\Controllers\Api\TagController;
 use App\Http\Controllers\Api\TaskController;
@@ -89,6 +90,23 @@ Route::middleware(['auth:sanctum', 'tester.scope'])->group(function () {
         ->name('work-reports.general-managers');
     Route::post('work-reports/generate', [WorkReportController::class, 'generate'])->name('work-reports.generate');
     Route::apiResource('work-reports', WorkReportController::class);
+
+    // Team & outbound Mailbox
+    Route::prefix('mailbox')->name('mailbox.')->group(function () {
+        Route::get('status', [MailboxController::class, 'status'])->name('status');
+        Route::get('recipients', [MailboxController::class, 'recipients'])->name('recipients');
+        Route::get('threads', [MailboxController::class, 'index'])->name('threads.index');
+        Route::post('threads', [MailboxController::class, 'store'])->name('threads.store');
+        Route::get('threads/{thread}', [MailboxController::class, 'show'])->name('threads.show');
+        Route::patch('threads/{thread}', [MailboxController::class, 'update'])->name('threads.update');
+        Route::delete('threads/{thread}', [MailboxController::class, 'destroy'])->name('threads.destroy');
+        Route::post('threads/{thread}/reply', [MailboxController::class, 'reply'])->name('threads.reply');
+        Route::patch('messages/{message}', [MailboxController::class, 'updateMessage'])->name('messages.update');
+        Route::post('messages/{message}/send', [MailboxController::class, 'sendDraft'])->name('messages.send');
+        Route::delete('messages/{message}', [MailboxController::class, 'destroyMessage'])->name('messages.destroy');
+        Route::post('messages/{message}/convert-task', [MailboxController::class, 'convertToTask'])->name('messages.convert-task');
+        Route::post('messages/{message}/convert-bug', [MailboxController::class, 'convertToBug'])->name('messages.convert-bug');
+    });
 
     // Juju AI Assistant & AI Model Configuration
     Route::post('juju/chat', [JujuAssistantController::class, 'chat'])->name('juju.chat');
