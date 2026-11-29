@@ -45,15 +45,20 @@ class MailboxController extends Controller
 
         $term = trim((string) ($filters['q'] ?? ''));
 
+        $userId = (int) $request->user()->id;
+
         $users = User::query()
-            ->where('is_active', true)
+            ->where(function (Builder $query): void {
+                $query->whereNull('is_active')
+                    ->orWhere('is_active', true);
+            })
             ->when($term !== '', function (Builder $query) use ($term): void {
                 $query->where(function (Builder $inner) use ($term): void {
                     $inner->where('name', 'like', "%{$term}%")
                         ->orWhere('email', 'like', "%{$term}%");
                 });
             })
-            ->orderByRaw('case when id = ? then 1 else 0 end', [$request->user()->id])
+            ->orderByRaw("case when id = {$userId} then 0 else 1 end")
             ->orderBy('name')
             ->limit(30)
             ->get(['id', 'name', 'email', 'role'])
@@ -62,7 +67,7 @@ class MailboxController extends Controller
                 'name' => $user->name,
                 'email' => $user->email,
                 'role_label' => $user->roleLabel(),
-                'is_self' => (int) $user->id === (int) $request->user()->id,
+                'is_self' => (int) $user->id === $userId,
             ]);
 
         return response()->json(['data' => $users]);

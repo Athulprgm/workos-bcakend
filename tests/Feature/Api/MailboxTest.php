@@ -25,11 +25,42 @@ class MailboxTest extends TestCase
         Sanctum::actingAs($tester, ['tester']);
 
         $this->getJson('/api/mailbox/threads')->assertForbidden();
+        $this->getJson('/api/mailbox/recipients')->assertForbidden();
         $this->postJson('/api/mailbox/threads', [
             'to' => ['someone@example.com'],
             'subject' => 'Blocked',
             'body' => 'Testers cannot access mailbox',
         ])->assertForbidden();
+    }
+
+    public function test_recipients_endpoint_returns_suggestions_with_current_user_first(): void
+    {
+        $current = User::factory()->create(['name' => 'Charlie Self', 'email' => 'charlie@workos.local']);
+        $alice = User::factory()->create(['name' => 'Alice Admin', 'email' => 'alice@workos.local']);
+        $bob = User::factory()->create(['name' => 'Bob Dev', 'email' => 'bob@workos.local']);
+
+        Sanctum::actingAs($current);
+
+        $response = $this->getJson('/api/mailbox/recipients')
+            ->assertOk()
+            ->assertJsonStructure([
+                'data' => [
+                    '*' => ['id', 'name', 'email', 'role_label', 'is_self'],
+                ],
+            ]);
+
+        $data = $response->json('data');
+        $this->assertNotEmpty($data);
+        $this->assertTrue($data[0]['is_self']);
+        $this->assertSame($current->id, $data[0]['id']);
+
+        // Search filtering by name or email
+        $filterRes = $this->getJson('/api/mailbox/recipients?q=alice')
+            ->assertOk()
+            ->json('data');
+
+        $this->assertCount(1, $filterRes);
+        $this->assertSame('alice@workos.local', $filterRes[0]['email']);
     }
 
     public function test_user_can_send_internal_email_and_recipient_receives_unread_thread(): void
