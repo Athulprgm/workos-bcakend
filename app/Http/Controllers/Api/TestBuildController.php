@@ -7,11 +7,14 @@ use App\Models\Project;
 use App\Models\TestActivity;
 use App\Models\TestBuild;
 use App\Models\TestModuleResult;
+use App\Models\TesterInvitation;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -38,7 +41,37 @@ class TestBuildController extends Controller
         $data = $request->validate(['project_id' => ['required', 'integer', 'exists:projects,id']]);
         $project = Project::findOrFail($data['project_id']);
         abort_unless(! $request->user()->isTester() && $request->user()->can('view', $project), 403);
-        $testers = User::query()->where('role', 'tester')->where('is_active', true)->whereHas('testerAccessInvitations', fn (Builder $query) => $query->active()->whereHas('projects', fn (Builder $projects) => $projects->whereKey($project->id)))
+
+        $unlinkedInvitations = TesterInvitation::query()
+            ->where('owner_id', $request->user()->id)
+            ->whereNull('tester_user_id')
+            ->whereIn('status', ['pending', 'active'])
+            ->whereNull('revoked_at')
+            ->where(fn (Builder $query) => $query->whereNull('expires_at')->orWhere('expires_at', '>', now()))
+            ->get();
+
+        foreach ($unlinkedInvitations as $invitation) {
+            $tester = User::query()->where('email', $invitation->email)->first();
+            if ($tester && ! $tester->isTester()) {
+                continue;
+            }
+
+            $tester ??= User::create([
+                'name' => $invitation->name ?: 'Tester',
+                'email' => $invitation->email,
+                'password' => Hash::make(Str::random(48)),
+                'role' => 'tester',
+                'email_verified_at' => now(),
+            ]);
+
+            if (! $tester->isActive()) {
+                continue;
+            }
+
+            $invitation->update(['tester_user_id' => $tester->id, 'status' => 'active']);
+        }
+
+        $testers = User::query()->where('role', 'tester')->where('is_active', true)->whereHas('testerAccessInvitations', fn (Builder $query) => $query->active()->where('owner_id', $request->user()->id))
             ->orderBy('name')->get(['id', 'name', 'email']);
 
         return response()->json(['data' => $testers]);
@@ -69,14 +102,15 @@ class TestBuildController extends Controller
             'copy_from_build_id' => ['nullable', 'integer', 'exists:test_builds,id'],
         ]);
 
-        if (isset($data['tester_id'])) {
-            $this->assertAssignedTester((int) $data['tester_id'], $project);
-        }
+        $testerInvitation = isset($data['tester_id'])
+            ? $this->assertAssignedTester((int) $data['tester_id'], (int) $request->user()->id)
+            : null;
         if (in_array(false, $data['readiness_checklist'], true) || in_array(0, $data['readiness_checklist'], true)) {
             throw ValidationException::withMessages(['readiness_checklist' => 'Complete every readiness check before sending to QA.']);
         }
 
-        $build = DB::transaction(function () use ($data, $project, $request): TestBuild {
+        $build = DB::transaction(function () use ($data, $project, $request, $testerInvitation): TestBuild {
+            $testerInvitation?->projects()->syncWithoutDetaching([$project->id]);
             $build = TestBuild::create([
                 'project_id' => $project->id, 'created_by' => $request->user()->id, 'tester_id' => $data['tester_id'] ?? null,
                 'version' => $data['version'], 'environment' => $data['environment'], 'priority' => $data['priority'],
@@ -181,12 +215,20 @@ class TestBuildController extends Controller
         }
     }
 
-    private function assertAssignedTester(int $testerId, Project $project): void
+    private function assertAssignedTester(int $testerId, int $ownerId): TesterInvitation
     {
-        $allowed = User::query()->whereKey($testerId)->where('role', 'tester')->whereHas('testerAccessInvitations', fn (Builder $query) => $query->active()->whereHas('projects', fn (Builder $projects) => $projects->whereKey($project->id)))->exists();
-        if (! $allowed) {
-            throw ValidationException::withMessages(['tester_id' => 'Select an active tester with access to this project.']);
+        $invitation = TesterInvitation::query()
+            ->where('owner_id', $ownerId)
+            ->where('tester_user_id', $testerId)
+            ->active()
+            ->whereHas('tester', fn (Builder $query) => $query->where('role', 'tester')->where('is_active', true))
+            ->first();
+
+        if (! $invitation) {
+            throw ValidationException::withMessages(['tester_id' => 'Select an active tester invited to your workspace.']);
         }
+
+        return $invitation;
     }
 
     /** @return array<string, mixed> */

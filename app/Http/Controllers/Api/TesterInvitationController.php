@@ -53,15 +53,38 @@ class TesterInvitationController extends Controller
 
         $projects = $this->authorizedProjects($request->user(), $data['project_ids'] ?? []);
         $accessKey = $this->generateAccessKey();
+        $email = strtolower(trim($data['email']));
+        $existingTester = User::query()->where('email', $email)->first();
 
-        $invitation = DB::transaction(function () use ($data, $projects, $accessKey, $request): TesterInvitation {
+        if ($existingTester && ! $existingTester->isTester()) {
+            throw ValidationException::withMessages([
+                'email' => 'A team account already uses this email address.',
+            ]);
+        }
+
+        if ($existingTester && ! $existingTester->isActive()) {
+            throw ValidationException::withMessages([
+                'email' => 'This tester account is inactive. Reactivate it before sending a new invitation.',
+            ]);
+        }
+
+        $invitation = DB::transaction(function () use ($data, $projects, $accessKey, $request, $email, $existingTester): TesterInvitation {
+            $tester = $existingTester ?? User::create([
+                'name' => $data['name'],
+                'email' => $email,
+                'password' => Hash::make(Str::random(48)),
+                'role' => 'tester',
+                'email_verified_at' => now(),
+            ]);
+
             $invitation = TesterInvitation::create([
                 'owner_id' => $request->user()->id,
+                'tester_user_id' => $tester->id,
                 'name' => $data['name'],
-                'email' => strtolower(trim($data['email'])),
+                'email' => $email,
                 'key_hash' => Hash::make($accessKey),
                 'key_hint' => substr($accessKey, -4),
-                'status' => 'pending',
+                'status' => 'active',
                 'expires_at' => $data['expires_at'] ?? null,
             ]);
 
