@@ -194,8 +194,10 @@ class Task extends Model
      */
     public function isBlocked(): bool
     {
-        return $this->dependencies->contains(
-            fn (Task $dependency): bool => ! $dependency->status->isClosed()
-        );
+        return $this->dependencies->contains(function (Task $dependency): bool {
+            $status = TaskStatus::tryFrom((string) $dependency->getRawOriginal('status'));
+
+            return $status === null || ! $status->isClosed();
+        });
     }
 }

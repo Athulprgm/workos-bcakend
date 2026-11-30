@@ -254,7 +254,17 @@ class User extends Authenticatable
      */
     public function ensureDefaultWorkspaces(): void
     {
-        if ($this->workspaces()->count() === 0) {
+        if ($this->workspaces()->exists()) {
+            return;
+        }
+
+        $this->getConnection()->transaction(function (): void {
+            $this->newQuery()->whereKey($this->getKey())->lockForUpdate()->firstOrFail();
+
+            if ($this->workspaces()->exists()) {
+                return;
+            }
+
             $this->workspaces()->create([
                 'name' => 'External Company',
                 'slug' => 'external-company',
@@ -278,7 +288,7 @@ class User extends Authenticatable
                 'color' => '#F59E0B',
                 'settings' => ['role' => 'Individual Contributor', 'notify' => false],
             ]);
-        }
+        }, 3);
     }
 
     /**
