@@ -152,7 +152,8 @@ class TesterInvitationController extends Controller
     {
         $this->ensureInvitationOwner($request, $invitation);
 
-        $this->revokeInvitation($invitation);
+        $this->revokeTesterTokens($invitation);
+        $invitation->delete();
 
         return response()->noContent();
     }
