@@ -46,12 +46,12 @@ class TesterInvitationController extends Controller
                 'required', 'email', 'max:255',
                 Rule::unique('tester_invitations', 'email')->where('owner_id', $request->user()->id),
             ],
-            'project_ids' => ['required', 'array', 'min:1'],
+            'project_ids' => ['sometimes', 'array'],
             'project_ids.*' => ['integer', 'distinct'],
             'expires_at' => ['nullable', 'date', 'after:now'],
         ]);
 
-        $projects = $this->authorizedProjects($request->user(), $data['project_ids']);
+        $projects = $this->authorizedProjects($request->user(), $data['project_ids'] ?? []);
         $accessKey = $this->generateAccessKey();
 
         $invitation = DB::transaction(function () use ($data, $projects, $accessKey, $request): TesterInvitation {
@@ -84,7 +84,7 @@ class TesterInvitationController extends Controller
 
         $data = $request->validate([
             'name' => ['sometimes', 'required', 'string', 'max:255'],
-            'project_ids' => ['sometimes', 'array', 'min:1'],
+            'project_ids' => ['sometimes', 'array'],
             'project_ids.*' => ['integer', 'distinct'],
             'expires_at' => ['sometimes', 'nullable', 'date'],
         ]);
