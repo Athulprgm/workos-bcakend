@@ -381,6 +381,11 @@ class BugController extends Controller
                 'id' => $project->id,
                 'name' => $project->name,
                 'workspace_id' => $project->workspace_id,
+                'testing_url' => $project->testing_url,
+                'testing_base_url' => $project->testing_base_url,
+                'testing_modules' => $project->testing_modules ?? [],
+                'testing_credentials' => $project->testing_credentials ?? ['username' => null, 'password' => null],
+                'testing_notes' => $project->testing_notes,
             ]),
         ]);
     }

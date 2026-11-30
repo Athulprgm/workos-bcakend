@@ -36,6 +36,14 @@ class StoreProjectRequest extends FormRequest
             'due_at' => ['nullable', 'date'],
             'notes' => ['nullable', 'string'],
             'milestones' => ['nullable', 'array'],
+            'testing_url' => ['nullable', 'url:http,https', 'max:2048'],
+            'testing_base_url' => ['nullable', 'url:http,https', 'max:2048'],
+            'testing_modules' => ['nullable', 'array', 'max:100'],
+            'testing_modules.*' => ['string', 'max:120'],
+            'testing_credentials' => ['nullable', 'array'],
+            'testing_credentials.username' => ['nullable', 'string', 'max:255'],
+            'testing_credentials.password' => ['nullable', 'string', 'max:1000'],
+            'testing_notes' => ['nullable', 'string', 'max:20000'],
         ];
     }
 }

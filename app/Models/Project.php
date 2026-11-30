@@ -11,11 +11,13 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Str;
 
-#[Fillable(['user_id', 'workspace_id', 'name', 'slug', 'description', 'status', 'priority', 'tech_stack', 'repository_url', 'start_date', 'due_at', 'notes', 'milestones', 'archived_at'])]
+#[Fillable(['user_id', 'workspace_id', 'name', 'slug', 'description', 'status', 'priority', 'tech_stack', 'repository_url', 'start_date', 'due_at', 'notes', 'milestones', 'archived_at', 'testing_url', 'testing_base_url', 'testing_modules', 'testing_credentials', 'testing_notes'])]
 class Project extends Model
 {
     /** @use HasFactory<ProjectFactory> */
     use HasFactory;
+
+    protected $hidden = ['testing_credentials'];
 
     protected static function booted(): void
     {
@@ -40,6 +42,8 @@ class Project extends Model
             'status' => ProjectStatus::class,
             'tech_stack' => 'array',
             'milestones' => 'array',
+            'testing_modules' => 'array',
+            'testing_credentials' => 'encrypted:array',
             'start_date' => 'datetime',
             'due_at' => 'datetime',
             'archived_at' => 'datetime',

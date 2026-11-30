@@ -37,6 +37,14 @@ class UpdateProjectRequest extends FormRequest
             'notes' => ['sometimes', 'nullable', 'string'],
             'milestones' => ['sometimes', 'nullable', 'array'],
             'archived_at' => ['sometimes', 'nullable', 'date'],
+            'testing_url' => ['sometimes', 'nullable', 'url:http,https', 'max:2048'],
+            'testing_base_url' => ['sometimes', 'nullable', 'url:http,https', 'max:2048'],
+            'testing_modules' => ['sometimes', 'nullable', 'array', 'max:100'],
+            'testing_modules.*' => ['string', 'max:120'],
+            'testing_credentials' => ['sometimes', 'nullable', 'array'],
+            'testing_credentials.username' => ['nullable', 'string', 'max:255'],
+            'testing_credentials.password' => ['nullable', 'string', 'max:1000'],
+            'testing_notes' => ['sometimes', 'nullable', 'string', 'max:20000'],
         ];
     }
 }

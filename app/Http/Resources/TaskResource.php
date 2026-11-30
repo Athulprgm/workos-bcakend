@@ -2,6 +2,8 @@
 
 namespace App\Http\Resources;
 
+use App\Enums\TaskPriority;
+use App\Enums\TaskStatus;
 use App\Models\Task;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
@@ -16,6 +18,11 @@ class TaskResource extends JsonResource
      */
     public function toArray(Request $request): array
     {
+        $rawStatus = (string) $this->getRawOriginal('status');
+        $rawPriority = (string) $this->getRawOriginal('priority');
+        $status = TaskStatus::tryFrom($rawStatus)?->value ?? $rawStatus;
+        $priority = TaskPriority::tryFrom($rawPriority)?->value ?? $rawPriority;
+
         return [
             'id' => $this->id,
             'workspace_id' => $this->workspace_id ?? $this->project?->workspace_id,
@@ -24,8 +31,8 @@ class TaskResource extends JsonResource
             'parent_id' => $this->parent_id,
             'title' => $this->title,
             'description' => $this->description,
-            'status' => $this->status->value,
-            'priority' => $this->priority->value,
+            'status' => $status,
+            'priority' => $priority,
             'due_at' => $this->due_at,
             'completed_at' => $this->completed_at,
             'estimated_duration_minutes' => $this->estimated_duration_minutes,
@@ -44,7 +51,7 @@ class TaskResource extends JsonResource
                 ->map(fn (Task $task): array => [
                     'id' => $task->id,
                     'title' => $task->title,
-                    'status' => $task->status->value,
+                    'status' => TaskStatus::tryFrom((string) $task->getRawOriginal('status'))?->value ?? (string) $task->getRawOriginal('status'),
                 ])
                 ->values()),
             'subtasks_count' => $this->whenCounted('subtasks'),
@@ -55,8 +62,10 @@ class TaskResource extends JsonResource
 
     private function isOverdue(): bool
     {
+        $status = TaskStatus::tryFrom((string) $this->getRawOriginal('status'));
+
         return $this->due_at !== null
             && $this->due_at->isPast()
-            && ! $this->status->isClosed();
+            && ! $status?->isClosed();
     }
 }
