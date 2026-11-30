@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Mail\TesterInvitationMail;
 use App\Http\Resources\TesterInvitationResource;
 use App\Models\Project;
 use App\Models\TesterInvitation;
@@ -14,9 +15,12 @@ use Illuminate\Http\Response;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use Throwable;
 
 class TesterInvitationController extends Controller
 {
@@ -66,8 +70,10 @@ class TesterInvitationController extends Controller
             return $invitation;
         });
 
-        return TesterInvitationResource::make($invitation->load('projects'))
-            ->additional(['access_key' => $accessKey])
+        $mail = $this->sendInvitationEmail($invitation->load('projects'), $accessKey);
+
+        return TesterInvitationResource::make($invitation)
+            ->additional(['access_key' => $accessKey, ...$mail])
             ->response()
             ->setStatusCode(201);
     }
@@ -133,9 +139,12 @@ class TesterInvitationController extends Controller
 
         $this->revokeTesterTokens($invitation);
 
+        $mail = $this->sendInvitationEmail($invitation->load('projects'), $accessKey);
+
         return response()->json([
             'data' => new TesterInvitationResource($invitation->load('projects')),
             'access_key' => $accessKey,
+            ...$mail,
         ]);
     }
 
@@ -211,5 +220,36 @@ class TesterInvitationController extends Controller
     private function generateAccessKey(): string
     {
         return 'tst_'.Str::lower(Str::random(10)).'-'.Str::lower(Str::random(10)).'-'.Str::lower(Str::random(10));
+    }
+
+    /** @return array{email_status: string, login_url: string} */
+    private function sendInvitationEmail(TesterInvitation $invitation, string $accessKey): array
+    {
+        $loginUrl = rtrim((string) config('services.workos.frontend_url'), '/').'/login?portal=tester';
+        $mailer = (string) config('mail.default', 'log');
+
+        if ($mailer === 'log') {
+            return ['email_status' => 'not_configured', 'login_url' => $loginUrl];
+        }
+
+        try {
+            Mail::to($invitation->email)->send(new TesterInvitationMail(
+                testerName: $invitation->name,
+                accessKey: $accessKey,
+                loginUrl: $loginUrl,
+                projectNames: $invitation->projects->pluck('name')->all(),
+                expiresAt: $invitation->expires_at,
+            ));
+
+            return ['email_status' => 'sent', 'login_url' => $loginUrl];
+        } catch (Throwable $exception) {
+            Log::warning('Tester invitation email delivery failed', [
+                'invitation_id' => $invitation->id,
+                'mailer' => $mailer,
+                'error' => $exception->getMessage(),
+            ]);
+
+            return ['email_status' => 'failed', 'login_url' => $loginUrl];
+        }
     }
 }

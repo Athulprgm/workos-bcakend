@@ -2,6 +2,12 @@
 
 return [
 
+    'workos' => [
+        'frontend_url' => env('FRONTEND_URL', env('APP_ENV') === 'production'
+            ? 'https://workos-frontend-brown.vercel.app'
+            : 'http://localhost:5173'),
+    ],
+
     /*
     |--------------------------------------------------------------------------
     | Third Party Services
