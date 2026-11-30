@@ -120,6 +120,20 @@ class ProjectController extends Controller
         ]));
     }
 
+    public function sendToTesting(UpdateProjectRequest $request, Project $project): Response
+    {
+        $request->validate(['testing_url' => ['required', 'url:http,https', 'max:2048']]);
+        $details = $request->safe()->only(['testing_url', 'testing_base_url', 'testing_credentials', 'testing_modules', 'testing_notes']);
+
+        $project->getConnection()->transaction(function () use ($project, $details): void {
+            $current = Project::query()->lockForUpdate()->findOrFail($project->id);
+            abort_unless($current->status === ProjectStatus::Completed, 422, 'Complete this project before sending it to testing.');
+            $current->update($details);
+        });
+
+        return response()->noContent();
+    }
+
     public function destroy(Project $project): Response
     {
         $this->authorize('delete', $project);

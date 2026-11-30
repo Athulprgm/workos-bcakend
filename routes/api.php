@@ -73,6 +73,7 @@ Route::middleware(['auth:sanctum', 'tester.scope'])->group(function () {
     Route::apiResource('workspaces', WorkspaceController::class);
 
     // Projects and daily tasks
+    Route::put('projects/{project}/testing-handoff', [ProjectController::class, 'sendToTesting'])->name('projects.testing-handoff');
     Route::apiResource('projects', ProjectController::class);
     Route::apiResource('tasks', TaskController::class);
 

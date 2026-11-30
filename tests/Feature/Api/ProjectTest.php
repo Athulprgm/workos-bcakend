@@ -236,4 +236,24 @@ class ProjectTest extends TestCase
             ->assertOk()
             ->assertJsonPath('data.status', 'active');
     }
+
+    public function test_owner_can_publish_a_handoff_only_after_project_completion(): void
+    {
+        $owner = User::factory()->create();
+        $project = Project::factory()->for($owner)->create(['status' => 'in_progress']);
+        $url = "/api/projects/{$project->id}/testing-handoff";
+        $payload = ['testing_url' => 'https://test.example.com', 'testing_modules' => ['Billing'],
+            'testing_credentials' => ['accounts' => [['label' => 'Premium', 'username' => 'tester']]]];
+
+        Sanctum::actingAs($owner);
+        $this->putJson($url, $payload)->assertUnprocessable();
+        $this->assertNull($project->fresh()->testing_url);
+        $project->update(['status' => 'completed']);
+        $this->putJson($url, [])->assertJsonValidationErrors('testing_url');
+        $this->putJson($url, $payload)->assertNoContent();
+        $this->assertSame('Premium', $project->fresh()->testing_credentials['accounts'][0]['label']);
+
+        Sanctum::actingAs(User::factory()->create());
+        $this->putJson($url, $payload)->assertForbidden();
+    }
 }
