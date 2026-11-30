@@ -8,6 +8,7 @@
         <p style="line-height:1.6">Hi {{ $testerName }},</p>
         <p style="line-height:1.6">Use the secure tester access below to sign in to WorkOS.</p>
         <p style="margin:24px 0"><a href="{{ $loginUrl }}" style="display:inline-block;padding:12px 18px;border-radius:8px;background:#d7ff52;color:#17202b;font-weight:bold;text-decoration:none">Open tester login</a></p>
+        <p style="margin-top:-12px;font-size:12px;line-height:1.6">If the button does not open, use <a href="{{ $loginUrl }}" style="color:#365314;word-break:break-all">{{ $loginUrl }}</a>.</p>
         <p style="margin-bottom:6px;font-size:13px;font-weight:bold">Tester access key</p>
         <p style="padding:14px;background:#f4f6f8;border-radius:8px;font-family:monospace;word-break:break-all">{{ $accessKey }}</p>
         @if (count($projectNames))

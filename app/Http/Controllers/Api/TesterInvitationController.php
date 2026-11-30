@@ -225,7 +225,12 @@ class TesterInvitationController extends Controller
     /** @return array{email_status: string, login_url: string} */
     private function sendInvitationEmail(TesterInvitation $invitation, string $accessKey): array
     {
-        $loginUrl = rtrim((string) config('services.workos.frontend_url'), '/').'/login?portal=tester';
+        $frontendUrl = trim((string) config('services.workos.frontend_url'));
+        $frontendHost = parse_url($frontendUrl, PHP_URL_HOST);
+        if (app()->environment('production') && in_array($frontendHost, ['localhost', '127.0.0.1', '0.0.0.0'], true)) {
+            $frontendUrl = 'https://workos-frontend-brown.vercel.app';
+        }
+        $loginUrl = rtrim($frontendUrl, '/').'/login?portal=tester';
         $mailer = (string) config('mail.default', 'log');
 
         if ($mailer === 'log') {

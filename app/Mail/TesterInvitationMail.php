@@ -29,6 +29,9 @@ class TesterInvitationMail extends Mailable
 
     public function content(): Content
     {
-        return new Content(view: 'emails.tester-invitation');
+        return new Content(
+            view: 'emails.tester-invitation',
+            text: 'emails.tester-invitation-text',
+        );
     }
 }
