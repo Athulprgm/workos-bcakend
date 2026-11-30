@@ -83,7 +83,7 @@ class TestBuildController extends Controller
         abort_unless(in_array($project->status?->value, ['completed', 'ready_for_delivery'], true), 422, 'Complete this project before sending it to testing.');
         $data = $request->validate([
             'version' => ['required', 'string', 'max:80', Rule::unique('test_builds', 'version')->where('project_id', $project->id)],
-            'environment' => ['required', Rule::in(['staging', 'uat', 'production_like', 'other'])],
+            'environment' => ['required', Rule::in(['developer', 'staging', 'uat', 'live', 'production', 'production_like', 'other'])],
             'priority' => ['required', Rule::in(['low', 'medium', 'high', 'urgent'])],
             'due_date' => ['nullable', 'date', 'after_or_equal:today'], 'tester_id' => ['nullable', 'integer', 'exists:users,id'],
             'links' => ['required', 'array', 'min:1', 'max:20'], 'links.*' => ['required', 'array:name,type,url'],
@@ -134,6 +134,61 @@ class TestBuildController extends Controller
         });
 
         return response()->json(['data' => $this->serialize($build->load(['project:id,name', 'tester:id,name,email', 'modules', 'activities.user:id,name']))], 201);
+    }
+
+    public function update(Request $request, TestBuild $build): JsonResponse
+    {
+        $this->authorizeBuildManagement($request->user(), $build);
+        $data = $request->validate([
+            'version' => ['sometimes', 'required', 'string', 'max:80', Rule::unique('test_builds', 'version')->where('project_id', $build->project_id)->ignore($build->id)],
+            'environment' => ['sometimes', 'required', Rule::in(['developer', 'staging', 'uat', 'live', 'production', 'production_like', 'other'])],
+            'priority' => ['sometimes', 'required', Rule::in(['low', 'medium', 'high', 'urgent'])],
+            'due_date' => ['sometimes', 'nullable', 'date'],
+            'tester_id' => ['sometimes', 'nullable', 'integer', 'exists:users,id'],
+            'links' => ['sometimes', 'required', 'array', 'min:1', 'max:20'],
+            'links.*' => ['required', 'array:name,type,url'],
+            'links.*.name' => ['required', 'string', 'max:120'],
+            'links.*.type' => ['required', 'string', 'max:40'],
+            'links.*.url' => ['required', 'url:http,https', 'max:2048'],
+            'release_notes' => ['sometimes', 'nullable', 'string', 'max:10000'],
+            'changes' => ['sometimes', 'nullable', 'string', 'max:10000'],
+            'instructions' => ['sometimes', 'required', 'string', 'max:20000'],
+            'known_issues' => ['sometimes', 'nullable', 'string', 'max:10000'],
+        ]);
+
+        $testerInvitation = null;
+        if (array_key_exists('tester_id', $data) && $data['tester_id'] !== null) {
+            $testerInvitation = $this->assertAssignedTester((int) $data['tester_id'], (int) $request->user()->id);
+        }
+
+        DB::transaction(function () use ($build, $data, $testerInvitation): void {
+            $testerInvitation?->projects()->syncWithoutDetaching([$build->project_id]);
+            $build->update($data);
+            TestActivity::create([
+                'test_build_id' => $build->id,
+                'user_id' => auth()->id(),
+                'event' => 'build_updated',
+                'subject' => $build->version,
+            ]);
+        });
+
+        return response()->json(['data' => $this->serialize($build->fresh()->load(['project:id,name', 'tester:id,name,email', 'modules', 'activities.user:id,name']))]);
+    }
+
+    public function destroy(Request $request, TestBuild $build): \Illuminate\Http\Response
+    {
+        $this->authorizeBuildManagement($request->user(), $build);
+        $project = $build->project;
+        $wasLastPassedBuild = $build->status === 'qa_passed'
+            && ! TestBuild::query()->where('project_id', $project->id)->where('status', 'qa_passed')->whereKeyNot($build->id)->exists();
+
+        $build->delete();
+
+        if ($wasLastPassedBuild && $project->status?->value === 'ready_for_delivery') {
+            $project->update(['status' => 'completed']);
+        }
+
+        return response()->noContent();
     }
 
     public function show(Request $request, TestBuild $build): JsonResponse
@@ -204,6 +259,11 @@ class TestBuildController extends Controller
             return;
         }
         abort_unless($user->can('view', $build->project), 403);
+    }
+
+    private function authorizeBuildManagement(User $user, TestBuild $build): void
+    {
+        abort_unless(! $user->isTester() && $user->can('update', $build->project), 403);
     }
 
     private function scopeProject(Builder $query, User $user): void

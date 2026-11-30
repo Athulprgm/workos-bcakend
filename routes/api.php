@@ -79,6 +79,8 @@ Route::middleware(['auth:sanctum', 'tester.scope'])->group(function () {
     Route::get('testing/testers', [TestBuildController::class, 'testers'])->name('testing.testers');
     Route::post('projects/{project}/test-builds', [TestBuildController::class, 'store'])->name('projects.test-builds.store');
     Route::get('test-builds/{build}', [TestBuildController::class, 'show'])->name('test-builds.show');
+    Route::patch('test-builds/{build}', [TestBuildController::class, 'update'])->name('test-builds.update');
+    Route::delete('test-builds/{build}', [TestBuildController::class, 'destroy'])->name('test-builds.destroy');
     Route::get('test-builds/{build}/credentials', [TestBuildController::class, 'credentials'])->name('test-builds.credentials');
     Route::patch('test-builds/{build}/modules/{module}', [TestBuildController::class, 'updateModule'])->name('test-builds.modules.update');
     Route::post('test-builds/{build}/pass', [TestBuildController::class, 'pass'])->name('test-builds.pass');
