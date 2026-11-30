@@ -22,6 +22,7 @@ class EnsureTesterScope
         }
 
         $allowed = $request->is('api/testing', 'api/testing/*')
+            || $request->is('api/test-builds/*')
             || $request->is('api/auth/me', 'api/auth/logout');
 
         if (! $allowed) {
