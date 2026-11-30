@@ -22,6 +22,7 @@ class BugResource extends JsonResource
             'number' => $this->number,
             'workspace_id' => $this->workspace_id,
             'project_id' => $this->project_id,
+            'test_build_id' => $this->test_build_id,
             'project' => $this->whenLoaded('project', fn () => [
                 'id' => $this->project->id,
                 'name' => $this->project->name,

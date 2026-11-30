@@ -8,6 +8,7 @@ enum ProjectStatus: string
     case InProgress = 'in_progress';
     case OnHold = 'on_hold';
     case Completed = 'completed';
+    case ReadyForDelivery = 'ready_for_delivery';
     case Cancelled = 'cancelled';
 
     // Legacy statuses for backward compatibility with existing tests
@@ -19,7 +20,7 @@ enum ProjectStatus: string
     {
         return match ($this) {
             self::Planning, self::InProgress, self::OnHold, self::Active, self::Paused => true,
-            self::Completed, self::Cancelled, self::Archived => false,
+            self::Completed, self::ReadyForDelivery, self::Cancelled, self::Archived => false,
         };
     }
 }

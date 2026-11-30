@@ -17,6 +17,7 @@ class Bug extends Model
     protected $fillable = [
         'workspace_id',
         'project_id',
+        'test_build_id',
         'number',
         'title',
         'module',
@@ -78,6 +79,11 @@ class Bug extends Model
     public function project(): BelongsTo
     {
         return $this->belongsTo(Project::class);
+    }
+
+    public function testBuild(): BelongsTo
+    {
+        return $this->belongsTo(TestBuild::class);
     }
 
     public function workspace(): BelongsTo

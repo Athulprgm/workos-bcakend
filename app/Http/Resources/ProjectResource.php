@@ -36,7 +36,7 @@ class ProjectResource extends JsonResource
             'testing_url' => $this->testing_url,
             'testing_base_url' => $this->testing_base_url,
             'testing_modules' => $this->testing_modules ?? [],
-            'testing_credentials' => $this->testing_credentials ?? ['username' => null, 'password' => null],
+            'has_testing_credentials' => filled($this->testing_credentials),
             'testing_notes' => $this->testing_notes,
             'milestones' => $this->milestones ?? [],
             'archived_at' => $this->archived_at,

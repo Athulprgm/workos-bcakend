@@ -8,6 +8,8 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\BugResource;
 use App\Models\Bug;
 use App\Models\Project;
+use App\Models\TestActivity;
+use App\Models\TestBuild;
 use App\Models\User;
 use App\Services\TelegramService;
 use Illuminate\Database\Eloquent\Builder;
@@ -127,6 +129,7 @@ class BugController extends Controller
 
         $data = $request->validate([
             'project_id' => ['required', 'integer', 'exists:projects,id'],
+            'test_build_id' => ['nullable', 'integer', 'exists:test_builds,id'],
             'title' => ['required', 'string', 'max:255'],
             'module' => ['nullable', 'string', 'max:120'],
             'details' => ['nullable', 'string', 'max:20000'],
@@ -141,6 +144,12 @@ class BugController extends Controller
 
         $user = $request->user();
         $project = $this->resolveProject($user, (int) $data['project_id']);
+        if (isset($data['test_build_id']) && ! TestBuild::query()->whereKey($data['test_build_id'])->where('project_id', $project->id)->exists()) {
+            throw ValidationException::withMessages(['test_build_id' => 'Choose a test build from this project.']);
+        }
+        if ($user->isTester() && isset($data['test_build_id']) && TestBuild::whereKey($data['test_build_id'])->value('tester_id') !== $user->id) {
+            abort(403, 'You are not assigned to this test build.');
+        }
         $module = isset($data['module']) && trim((string) $data['module']) !== ''
             ? trim((string) $data['module'])
             : null;
@@ -171,6 +180,7 @@ class BugController extends Controller
                 $bug = Bug::create([
                     'workspace_id' => $project->workspace_id,
                     'project_id' => $project->id,
+                    'test_build_id' => $data['test_build_id'] ?? null,
                     'number' => Bug::nextNumberFor($project),
                     'title' => $data['title'],
                     'module' => $module,
@@ -202,6 +212,10 @@ class BugController extends Controller
         }
 
         $bug = $bug->load(['project', 'tester', 'creator', 'validator', 'githubLinks']);
+
+        if ($bug->test_build_id) {
+            TestActivity::create(['test_build_id' => $bug->test_build_id, 'user_id' => $user->id, 'event' => 'issue_reported', 'subject' => $bug->title]);
+        }
 
         $this->notifyBug($bug, $user, TelegramService::EVENT_BUG_CREATED, '🐞 New bug reported');
 
@@ -307,6 +321,25 @@ class BugController extends Controller
 
         $bug = $bug->load(['project', 'tester', 'creator', 'validator', 'githubLinks']);
 
+        if ($bug->test_build_id && $bug->status !== $previousStatus) {
+            $buildStatus = match ($bug->status) {
+                BugStatus::Fixed => 'ready_for_retest',
+                BugStatus::Retesting => 'retesting',
+                BugStatus::Reopen, BugStatus::NotFixed => 'changes_required',
+                default => null,
+            };
+            if ($buildStatus !== null) {
+                TestBuild::whereKey($bug->test_build_id)->update(['status' => $buildStatus]);
+            }
+            TestActivity::create(['test_build_id' => $bug->test_build_id, 'user_id' => $user->id,
+                'event' => match ($bug->status) {
+                    BugStatus::Fixed => 'issue_ready_for_retest',
+                    BugStatus::Retesting => 'issue_retesting',
+                    BugStatus::Reopen => 'issue_reopened',
+                    default => 'issue_status_changed',
+                }, 'subject' => $bug->title, 'details' => ['from' => $previousStatus?->value, 'to' => $bug->status?->value]]);
+        }
+
         $changes = [];
         if ($bug->status !== $previousStatus) {
             $changes['Status'] = Str::headline((string) $previousStatus?->value).' → '.Str::headline($bug->status->value);
@@ -384,7 +417,7 @@ class BugController extends Controller
                 'testing_url' => $project->testing_url,
                 'testing_base_url' => $project->testing_base_url,
                 'testing_modules' => $project->testing_modules ?? [],
-                'testing_credentials' => $project->testing_credentials ?? ['username' => null, 'password' => null],
+                'has_testing_credentials' => filled($project->testing_credentials),
                 'testing_notes' => $project->testing_notes,
             ]),
         ]);

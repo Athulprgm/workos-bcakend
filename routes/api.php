@@ -18,6 +18,7 @@ use App\Http\Controllers\Api\TaskController;
 use App\Http\Controllers\Api\TaskDependencyController;
 use App\Http\Controllers\Api\TeamController;
 use App\Http\Controllers\Api\TelegramController;
+use App\Http\Controllers\Api\TestBuildController;
 use App\Http\Controllers\Api\TesterInvitationController;
 use App\Http\Controllers\Api\WorkLogController;
 use App\Http\Controllers\Api\WorkReportController;
@@ -74,6 +75,13 @@ Route::middleware(['auth:sanctum', 'tester.scope'])->group(function () {
 
     // Projects and daily tasks
     Route::put('projects/{project}/testing-handoff', [ProjectController::class, 'sendToTesting'])->name('projects.testing-handoff');
+    Route::get('testing/builds', [TestBuildController::class, 'index'])->name('testing.builds.index');
+    Route::get('testing/testers', [TestBuildController::class, 'testers'])->name('testing.testers');
+    Route::post('projects/{project}/test-builds', [TestBuildController::class, 'store'])->name('projects.test-builds.store');
+    Route::get('test-builds/{build}', [TestBuildController::class, 'show'])->name('test-builds.show');
+    Route::get('test-builds/{build}/credentials', [TestBuildController::class, 'credentials'])->name('test-builds.credentials');
+    Route::patch('test-builds/{build}/modules/{module}', [TestBuildController::class, 'updateModule'])->name('test-builds.modules.update');
+    Route::post('test-builds/{build}/pass', [TestBuildController::class, 'pass'])->name('test-builds.pass');
     Route::apiResource('projects', ProjectController::class);
     Route::apiResource('tasks', TaskController::class);
 

@@ -71,6 +71,11 @@ class Project extends Model
         return $this->hasMany(Task::class);
     }
 
+    public function testBuilds(): HasMany
+    {
+        return $this->hasMany(TestBuild::class)->latest('id');
+    }
+
     /**
      * Only the top level tasks, excluding subtasks.
      */
