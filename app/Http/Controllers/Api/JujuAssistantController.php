@@ -33,20 +33,20 @@ class JujuAssistantController extends Controller
      */
     public function getLiveToken(Request $request): JsonResponse
     {
-        $user     = $request->user();
-        $cacheKey = 'gemini_live_token_' . $user->id;
-
-        // Return cached result if still valid
-        $cached = Cache::get($cacheKey);
-        if ($cached) {
-            return response()->json($cached);
-        }
-
+        $user      = $request->user();
         $apiKey    = config('services.gemini.api_key', env('GEMINI_API_KEY'));
         $liveModel = config('services.gemini.live_model', env('GEMINI_LIVE_MODEL', 'gemini-3.8-live'));
 
         if (empty($apiKey)) {
             return response()->json(['error' => 'Gemini API key not configured'], 503);
+        }
+
+        // Include key/model hash so config changes take effect immediately
+        $cacheKey = 'gemini_live_token_' . $user->id . '_' . substr(md5($liveModel . '|' . $apiKey), 0, 12);
+
+        $cached = Cache::get($cacheKey);
+        if ($cached) {
+            return response()->json($cached);
         }
 
         // The route is authenticated (Bearer JWT), so only this user's session gets the key.
@@ -1858,7 +1858,8 @@ class JujuAssistantController extends Controller
             return null;
         }
 
-        $cacheKey = 'tts_gemini_aoede_' . md5($speechSnippet);
+        $resolvedVoice = trim((string) ($voice ?: config('services.gemini.voice', 'Aoede')));
+        $cacheKey = 'tts_neural_' . md5($resolvedVoice . '|' . $speechSnippet);
         try {
             $cached = Cache::store('file')->get($cacheKey);
             if ($cached && ! empty($cached['audio'])) {
@@ -1895,11 +1896,11 @@ class JujuAssistantController extends Controller
 
         $hasMalayalam = (bool) preg_match('/[\x{0D00}-\x{0D7F}]/u', $speechSnippet);
 
-        // 1. Primary Engine: High-fidelity Neural Audio (Gemini 3.8 Flash TTS / 2.0 Flash)
+        // 1. Primary Engine: High-fidelity Neural Audio (Gemini 3.8 Flash TTS / Lite TTS)
         $geminiKey = config('services.gemini.api_key', env('GEMINI_API_KEY'));
         $ttsModel = config('services.gemini.tts_model', env('GEMINI_TTS_MODEL', 'gemini-3.8-flash-tts'));
         if (! empty($geminiKey)) {
-            $modelsToTry = array_unique([$ttsModel, 'gemini-3.8-flash-tts', 'gemini-2.0-flash']);
+            $modelsToTry = array_values(array_unique([$ttsModel, 'gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']));
             foreach ($modelsToTry as $candidateModel) {
                 try {
                     $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$candidateModel}:generateContent?key={$geminiKey}";
@@ -1911,9 +1912,6 @@ class JujuAssistantController extends Controller
                             'x-goog-api-key' => $geminiKey,
                         ])
                         ->post($endpoint, [
-                            'systemInstruction' => [
-                                'parts' => [['text' => 'You are Juju, a warm, articulate, and completely natural human voice. Speak the provided text with relaxed human conversational inflection, clear pronunciation, and gentle warmth. Do not add introductory words or meta-commentary.']],
-                            ],
                             'contents' => [
                                 ['parts' => [['text' => $speechSnippet]]],
                             ],
@@ -1921,7 +1919,7 @@ class JujuAssistantController extends Controller
                                 'responseModalities' => ['AUDIO'],
                                 'speechConfig' => [
                                     'voiceConfig' => [
-                                        'prebuiltVoiceConfig' => ['voiceName' => $voice ?: config('services.gemini.voice', 'Aoede')],
+                                        'prebuiltVoiceConfig' => ['voiceName' => $resolvedVoice],
                                     ],
                                 ],
                             ],
@@ -1935,6 +1933,7 @@ class JujuAssistantController extends Controller
                                     'audio' => $p['inlineData']['data'],
                                     'mime_type' => $p['inlineData']['mimeType'] ?? 'audio/wav',
                                     'engine' => 'gemini_neural_voice',
+                                    'voice' => $resolvedVoice,
                                 ];
                                 try {
                                     Cache::store('file')->put($cacheKey, $result, 86400 * 7);
@@ -1943,6 +1942,11 @@ class JujuAssistantController extends Controller
                                 return $result;
                             }
                         }
+                    } else {
+                        Log::warning('Gemini audio generation non-200 on ' . $candidateModel, [
+                            'status' => $res->status(),
+                            'body' => mb_substr($res->body(), 0, 300),
+                        ]);
                     }
                 } catch (\Throwable $e) {
                     Log::warning('Gemini audio generation error on ' . $candidateModel, ['error' => $e->getMessage()]);

@@ -39,6 +39,7 @@ class BugResource extends JsonResource
             ] : null),
             'tester_id' => $this->tester_id,
             'tester_name' => $this->displayTesterName(),
+            'tester_name_raw' => $this->tester_name,
             'created_by' => $this->whenLoaded('creator', fn () => $this->creator ? [
                 'id' => $this->creator->id,
                 'name' => $this->creator->name,

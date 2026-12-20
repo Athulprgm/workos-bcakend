@@ -54,7 +54,7 @@ class TestBuild extends Model
 
     public function modules(): HasMany
     {
-        return $this->hasMany(TestModuleResult::class);
+        return $this->hasMany(TestModuleResult::class)->orderBy('id');
     }
 
     public function bugs(): HasMany

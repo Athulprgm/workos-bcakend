@@ -87,7 +87,22 @@ class TesterAccessTest extends TestCase
         $this->tester($token, 'GET', '/api/testing/projects')
             ->assertOk()
             ->assertJsonCount(1, 'data')
-            ->assertJsonPath('data.0.id', $project->id);
+            ->assertJsonPath('data.0.id', $project->id)
+            ->assertJsonMissing(['password' => 'qa-secret']);
+
+        $project->update([
+            'testing_credentials' => [
+                'accounts' => [['label' => 'Admin', 'username' => 'qa', 'password' => 'qa-secret']],
+            ],
+        ]);
+
+        $this->tester($token, 'GET', '/api/testing/projects/'.$project->id.'/credentials')
+            ->assertOk()
+            ->assertHeader('Cache-Control', 'no-store, private')
+            ->assertJsonPath('data.accounts.0.password', 'qa-secret');
+
+        $this->tester($token, 'GET', '/api/testing/projects/'.$restrictedProject->id.'/credentials')
+            ->assertForbidden();
 
         $this->tester($token, 'GET', '/api/projects')->assertForbidden();
         $this->tester($token, 'GET', '/api/dashboard')->assertForbidden();

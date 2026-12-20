@@ -62,6 +62,16 @@ class BugTest extends TestCase
             ->assertJsonCount(1, 'data')
             ->assertJsonPath('data.0.title', 'Checkout crashes on mobile');
 
+        $this->getJson('/api/testing/bugs?search=BUG-0001')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.bug_id', 'BUG-0001');
+
+        $this->getJson('/api/testing/bugs?search=%232')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.bug_id', 'BUG-0002');
+
         $this->getJson('/api/testing/bugs?status=fixed&priority=low')
             ->assertOk()
             ->assertJsonCount(1, 'data')

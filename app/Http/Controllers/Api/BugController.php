@@ -261,6 +261,10 @@ class BugController extends Controller
         if (array_key_exists('project_id', $data)) {
             $project = $this->resolveProject($user, (int) $data['project_id']);
             $data['workspace_id'] = $project->workspace_id;
+
+            if ((int) $project->id !== (int) $bug->project_id) {
+                $data['test_build_id'] = null;
+            }
         }
 
         if (array_key_exists('tester_id', $data) && $data['tester_id'] !== null) {
@@ -424,6 +428,20 @@ class BugController extends Controller
     }
 
     /**
+     * Serve encrypted project testing credentials on demand with no-store headers.
+     */
+    public function projectCredentials(Request $request, Project $project): JsonResponse
+    {
+        $this->resolveProject($request->user(), (int) $project->id);
+
+        return response()->json([
+            'data' => $project->testing_credentials ?? [],
+        ])
+            ->header('Cache-Control', 'private, no-store')
+            ->header('Pragma', 'no-cache');
+    }
+
+    /**
      * @param  array<string, string|null>  $extra
      */
     private function notifyBug(Bug $bug, User $actor, string $event, string $heading, array $extra = []): void
@@ -478,14 +496,24 @@ class BugController extends Controller
         $term = $filters['search'] ?? null;
 
         if ($term) {
-            $query->where(function (Builder $inner) use ($term): void {
-                $inner->where('title', 'like', "%{$term}%")
-                    ->orWhere('module', 'like', "%{$term}%")
-                    ->orWhere('details', 'like', "%{$term}%")
-                    ->orWhere('testing_notes', 'like', "%{$term}%")
-                    ->orWhere('tester_name', 'like', "%{$term}%")
-                    ->orWhere('number', ctype_digit($term) ? (int) $term : -1)
-                    ->orWhereHas('project', fn (Builder $project) => $project->where('name', 'like', "%{$term}%"));
+            $trimmedTerm = trim((string) $term);
+            $matchedNumber = null;
+
+            if (preg_match('/^(?:bug-?|#)?0*(\d{1,9})$/i', $trimmedTerm, $matches)) {
+                $matchedNumber = (int) $matches[1];
+            }
+
+            $query->where(function (Builder $inner) use ($trimmedTerm, $matchedNumber): void {
+                $inner->where('title', 'like', "%{$trimmedTerm}%")
+                    ->orWhere('module', 'like', "%{$trimmedTerm}%")
+                    ->orWhere('details', 'like', "%{$trimmedTerm}%")
+                    ->orWhere('testing_notes', 'like', "%{$trimmedTerm}%")
+                    ->orWhere('tester_name', 'like', "%{$trimmedTerm}%")
+                    ->orWhereHas('project', fn (Builder $project) => $project->where('name', 'like', "%{$trimmedTerm}%"));
+
+                if ($matchedNumber !== null) {
+                    $inner->orWhere('number', $matchedNumber);
+                }
             });
         }
     }

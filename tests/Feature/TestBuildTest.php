@@ -62,7 +62,12 @@ class TestBuildTest extends TestCase
         Sanctum::actingAs($owner);
         $buildId = $this->postJson("/api/projects/{$project->id}/test-builds", $this->payload())->assertCreated()->json('data.id');
         $this->postJson("/api/test-builds/{$buildId}/pass", [])->assertUnprocessable();
-        $this->patchJson("/api/test-builds/{$buildId}/modules/Login", ['status' => 'passed'])->assertOk();
+        $this->patchJson("/api/test-builds/{$buildId}/modules/Login", ['status' => 'testing', 'notes' => 'Checking login'])->assertOk()
+            ->assertJsonPath('data.modules.0.module', 'Login')
+            ->assertJsonPath('data.modules.0.notes', 'Checking login');
+        $this->patchJson("/api/test-builds/{$buildId}/modules/Login", ['status' => 'passed', 'notes' => ''])->assertOk()
+            ->assertJsonPath('data.modules.0.module', 'Login')
+            ->assertJsonPath('data.modules.0.notes', null);
         $this->patchJson("/api/test-builds/{$buildId}/modules/Dashboard", ['status' => 'passed'])->assertOk();
         $this->postJson("/api/test-builds/{$buildId}/pass", ['qa_notes' => 'Verified'])->assertOk()->assertJsonPath('data.status', 'qa_passed');
         $this->assertSame(ProjectStatus::ReadyForDelivery, $project->fresh()->status);

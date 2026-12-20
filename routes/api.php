@@ -145,6 +145,7 @@ Route::middleware(['auth:sanctum', 'tester.scope'])->group(function () {
     // Testing module: owners manage invitations; testers are locked to these routes.
     Route::prefix('testing')->name('testing.')->group(function () {
         Route::get('projects', [BugController::class, 'projects'])->name('projects');
+        Route::get('projects/{project}/credentials', [BugController::class, 'projectCredentials'])->name('projects.credentials');
         Route::get('bugs/stats', [BugController::class, 'stats'])->name('bugs.stats');
         Route::apiResource('bugs', BugController::class);
 

@@ -25,7 +25,9 @@ class TestBuildController extends Controller
     public function index(Request $request): JsonResponse
     {
         $filters = $request->validate(['status' => ['nullable', 'string', 'max:32'], 'q' => ['nullable', 'string', 'max:100']]);
-        $builds = TestBuild::query()->with(['project:id,name', 'tester:id,name,email', 'modules'])
+        $builds = TestBuild::query()
+            ->with(['project:id,name', 'tester:id,name,email', 'modules'])
+            ->withCount(['bugs as open_issue_count' => fn (Builder $query) => $query->whereNotIn('status', ['closed'])])
             ->whereHas('project', fn (Builder $query) => $this->scopeProject($query, $request->user()))
             ->when($request->user()->isTester(), fn (Builder $query) => $query->where('tester_id', $request->user()->id))
             ->when($filters['status'] ?? null, fn (Builder $query, string $status) => $query->where('status', $status))
@@ -161,12 +163,13 @@ class TestBuildController extends Controller
             $testerInvitation = $this->assertAssignedTester((int) $data['tester_id'], (int) $request->user()->id);
         }
 
-        DB::transaction(function () use ($build, $data, $testerInvitation): void {
+        $userId = $request->user()->id;
+        DB::transaction(function () use ($build, $data, $testerInvitation, $userId): void {
             $testerInvitation?->projects()->syncWithoutDetaching([$build->project_id]);
             $build->update($data);
             TestActivity::create([
                 'test_build_id' => $build->id,
-                'user_id' => auth()->id(),
+                'user_id' => $userId,
                 'event' => 'build_updated',
                 'subject' => $build->version,
             ]);
@@ -218,8 +221,12 @@ class TestBuildController extends Controller
         $data = $request->validate(['status' => ['required', Rule::in(self::MODULE_STATES)], 'notes' => ['nullable', 'string', 'max:10000']]);
         $result = $build->modules()->where('module', $module)->firstOrFail();
         $previousStatus = $result->status;
-        $result->update(['status' => $data['status'], 'notes' => $data['notes'] ?? $result->notes,
-            'updated_by' => $request->user()->id, 'tested_at' => $data['status'] === 'not_tested' ? null : now()]);
+        $result->update([
+            'status' => $data['status'],
+            'notes' => array_key_exists('notes', $data) ? $data['notes'] : $result->notes,
+            'updated_by' => $request->user()->id,
+            'tested_at' => $data['status'] === 'not_tested' ? null : now(),
+        ]);
         if ($data['status'] === 'testing' && $build->status === 'ready_for_qa') {
             $build->update(['status' => 'testing']);
         } elseif ($data['status'] === 'testing' && in_array($build->status, ['ready_for_retest', 'changes_required'], true)) {
@@ -304,7 +311,7 @@ class TestBuildController extends Controller
             'priority' => $build->priority, 'tester' => $build->tester ? ['id' => $build->tester->id, 'name' => $build->tester->name, 'email' => $build->tester->email] : null,
             'due_date' => $build->due_date?->format('Y-m-d'), 'sent_at' => $build->sent_at?->toIso8601String(),
             'passed' => $passed, 'total' => $total, 'progress' => $total ? (int) round($passed / $total * 100) : 0,
-            'issue_count' => $build->bugs()->whereNotIn('status', ['closed'])->count(), 'links' => $build->links ?? [],
+            'issue_count' => $build->open_issue_count ?? $build->bugs()->whereNotIn('status', ['closed'])->count(), 'links' => $build->links ?? [],
             'release_notes' => $build->release_notes, 'changes' => $build->changes, 'instructions' => $build->instructions,
             'known_issues' => $build->known_issues, 'readiness_checklist' => $build->readiness_checklist ?? [],
             'modules' => $build->modules->map(fn (TestModuleResult $module): array => [
