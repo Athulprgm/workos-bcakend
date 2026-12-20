@@ -25,7 +25,7 @@ class GeminiService
     /**
      * Ask Gemini a question with contextual workspace data.
      */
-    public function ask(string $prompt, string $systemContext = ''): ?string
+    public function ask(string $prompt, string $systemContext = '', bool $replaceSystemPrompt = false): ?string
     {
         if (! $this->isConfigured()) {
             return null;
@@ -34,9 +34,11 @@ class GeminiService
         try {
             $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$this->model}:generateContent";
 
-            $systemInstruction = config('juju_persona.system_prompt')
-                ."\n\nWORKSPACE CONTEXT & ACTIVE MEMORY:\n"
-                .$systemContext;
+            $systemInstruction = $replaceSystemPrompt
+                ? $systemContext
+                : config('juju_persona.system_prompt')
+                    ."\n\nWORKSPACE CONTEXT & ACTIVE MEMORY:\n"
+                    .$systemContext;
 
             $payload = [
                 'system_instruction' => [

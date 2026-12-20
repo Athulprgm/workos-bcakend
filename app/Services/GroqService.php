@@ -30,16 +30,18 @@ class GroqService
     /**
      * Ask Groq a question with contextual workspace data.
      */
-    public function ask(string $prompt, string $systemContext = ''): ?string
+    public function ask(string $prompt, string $systemContext = '', bool $replaceSystemPrompt = false): ?string
     {
         if (! $this->isConfigured()) {
             return null;
         }
 
         try {
-            $systemInstruction = config('juju_persona.system_prompt')
-                ."\n\nWORKSPACE CONTEXT & ACTIVE MEMORY:\n"
-                .$systemContext;
+            $systemInstruction = $replaceSystemPrompt
+                ? $systemContext
+                : config('juju_persona.system_prompt')
+                    ."\n\nWORKSPACE CONTEXT & ACTIVE MEMORY:\n"
+                    .$systemContext;
 
             $response = Http::timeout(15)
                 ->withHeaders([

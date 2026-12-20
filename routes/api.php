@@ -20,6 +20,7 @@ use App\Http\Controllers\Api\TeamController;
 use App\Http\Controllers\Api\TelegramController;
 use App\Http\Controllers\Api\TestBuildController;
 use App\Http\Controllers\Api\TesterInvitationController;
+use App\Http\Controllers\Api\TestingFixPromptController;
 use App\Http\Controllers\Api\WorkLogController;
 use App\Http\Controllers\Api\WorkReportController;
 use App\Http\Controllers\Api\WorkspaceController;
@@ -147,6 +148,7 @@ Route::middleware(['auth:sanctum', 'tester.scope'])->group(function () {
     Route::prefix('testing')->name('testing.')->group(function () {
         Route::get('projects', [BugController::class, 'projects'])->name('projects');
         Route::get('projects/{project}/credentials', [BugController::class, 'projectCredentials'])->name('projects.credentials');
+        Route::post('fix-prompt', [TestingFixPromptController::class, 'generate'])->middleware('throttle:20,1')->name('fix-prompt');
         Route::get('bugs/stats', [BugController::class, 'stats'])->name('bugs.stats');
         Route::apiResource('bugs', BugController::class);
 

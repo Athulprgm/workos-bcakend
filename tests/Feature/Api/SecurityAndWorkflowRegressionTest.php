@@ -227,4 +227,63 @@ class SecurityAndWorkflowRegressionTest extends TestCase
         $this->assertGreaterThanOrEqual(2, count($res->json('audio')));
         Http::assertSentCount(count($res->json('audio')));
     }
+
+    public function test_fix_prompt_endpoint_analyzes_bugs_and_modules_without_leaking_credentials(): void
+    {
+        $owner = User::factory()->create();
+        $project = Project::factory()->for($owner)->create([
+            'name' => 'Portal App',
+            'status' => ProjectStatus::Completed,
+            'testing_credentials' => [['label' => 'Admin', 'username' => 'qa', 'password' => 'TOP_SECRET_PW']],
+        ]);
+
+        Sanctum::actingAs($owner);
+        $buildId = $this->postJson("/api/projects/{$project->id}/test-builds", [
+            'version' => 'v3.0',
+            'environment' => 'staging',
+            'priority' => 'high',
+            'links' => [['name' => 'App', 'type' => 'website', 'url' => 'https://staging.example.com']],
+            'credentials' => [['label' => 'Admin', 'module' => 'Payments', 'role' => 'Admin', 'login_url' => null, 'username' => 'qa', 'password' => 'BUILD_SECRET_PW', 'notes' => null]],
+            'modules' => ['Payments', 'Reports'],
+            'instructions' => 'Verify checkout and report export.',
+            'readiness_checklist' => ['deployment' => true, 'login' => true],
+        ])->assertCreated()->json('data.id');
+
+        $this->patchJson("/api/test-builds/{$buildId}/modules/Payments", [
+            'status' => 'failed',
+            'notes' => 'Checkout button freezes on mobile viewport.',
+        ])->assertOk();
+
+        $this->postJson('/api/testing/bugs', [
+            'project_id' => $project->id,
+            'test_build_id' => $buildId,
+            'title' => 'Total miscalculates discount percentage',
+            'module' => 'Payments',
+            'details' => 'Applying 10% coupon deducts flat 10 instead.',
+            'priority' => 'critical',
+        ])->assertCreated();
+
+        $res = $this->postJson('/api/testing/fix-prompt', [
+            'project_id' => $project->id,
+            'test_build_id' => $buildId,
+            'use_ai' => false,
+            'extra_context' => 'Tester also noted slow loading on Safari.',
+        ])->assertOk();
+
+        $res->assertJsonPath('data.engine', 'structured_local');
+        $res->assertJsonPath('data.summary.bug_count', 1);
+        $res->assertJsonPath('data.summary.critical_count', 1);
+        $res->assertJsonPath('data.summary.failed_modules', 1);
+        $prompt = (string) $res->json('data.prompt');
+        $this->assertStringContainsString('Total miscalculates discount percentage', $prompt);
+        $this->assertStringContainsString('Checkout button freezes on mobile viewport.', $prompt);
+        $this->assertStringContainsString('Safari', $prompt);
+        $this->assertStringNotContainsString('TOP_SECRET_PW', $prompt);
+        $this->assertStringNotContainsString('BUILD_SECRET_PW', $prompt);
+
+        // Testers must be blocked from generating developer fix prompts.
+        $tester = User::factory()->create(['role' => UserRole::Tester->value]);
+        Sanctum::actingAs($tester);
+        $this->postJson('/api/testing/fix-prompt', [])->assertForbidden();
+    }
 }
