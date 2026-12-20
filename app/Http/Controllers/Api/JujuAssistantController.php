@@ -19,47 +19,70 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 
 class JujuAssistantController extends Controller
 {
     /**
-     * Issue an ephemeral Gemini Live API token for secure browser-side WebSocket connections.
-     *
-     * Strategy (in order):
-     *  1. Try Gemini ephemeral-tokens API → return short-lived token (production-safe).
-     *  2. If unavailable, return the raw API key directly — the endpoint is already
-     *     protected by the user's Bearer JWT, so only authenticated users receive it.
-     *     This is equivalent to the user calling Gemini with their own key.
+     * Issue a short-lived ephemeral Gemini Live API auth token for browser WebSocket sessions.
+     * Never returns the raw master GEMINI_API_KEY to clients.
      */
     public function getLiveToken(Request $request): JsonResponse
     {
-        $user      = $request->user();
-        $apiKey    = config('services.gemini.api_key', env('GEMINI_API_KEY'));
-        $liveModel = config('services.gemini.live_model', env('GEMINI_LIVE_MODEL', 'gemini-3.8-live'));
+        $user = $request->user();
+        $apiKey = config('services.gemini.api_key');
+        $liveModel = config('services.gemini.live_model', 'gemini-3.8-live');
 
-        if (empty($apiKey)) {
-            return response()->json(['error' => 'Gemini API key not configured'], 503);
+        if (empty($apiKey) || $apiKey === 'null') {
+            return response()->json(['error' => 'Gemini API key not configured.'], 503);
         }
 
-        // Include key/model hash so config changes take effect immediately
-        $cacheKey = 'gemini_live_token_' . $user->id . '_' . substr(md5($liveModel . '|' . $apiKey), 0, 12);
-
+        $cacheKey = 'gemini_live_ephemeral_'.$user->id.'_'.substr(md5($liveModel.'|'.$apiKey), 0, 12);
         $cached = Cache::get($cacheKey);
         if ($cached) {
             return response()->json($cached);
         }
 
-        // The route is authenticated (Bearer JWT), so only this user's session gets the key.
-        // Cache for 25 min to reduce token endpoint round-trips.
-        $result = [
-            'token'      => $apiKey,
-            'expires_at' => now()->addMinutes(30)->toIso8601String(),
-            'model'      => $liveModel,
-            'mode'       => 'direct',
-        ];
-        Cache::put($cacheKey, $result, now()->addMinutes(25));
+        try {
+            $expiresAt = now()->addMinutes(30);
+            $response = Http::timeout(8)
+                ->withHeaders([
+                    'x-goog-api-key' => $apiKey,
+                    'Content-Type' => 'application/json',
+                ])
+                ->post('https://generativelanguage.googleapis.com/v1alpha/auth_tokens', [
+                    'uses' => 1,
+                    'expireTime' => $expiresAt->toIso8601ZuluString(),
+                    'newSessionExpireTime' => now()->addMinutes(2)->toIso8601ZuluString(),
+                    'bidiGenerateContentSetup' => [
+                        'model' => str_starts_with($liveModel, 'models/') ? $liveModel : "models/{$liveModel}",
+                    ],
+                ]);
 
-        return response()->json($result);
+            $tokenName = $response->json('name');
+            if ($response->successful() && is_string($tokenName) && $tokenName !== '') {
+                $result = [
+                    'token' => $tokenName,
+                    'expires_at' => $expiresAt->toIso8601String(),
+                    'model' => $liveModel,
+                    'mode' => 'ephemeral',
+                ];
+                Cache::put($cacheKey, $result, now()->addSeconds(90));
+
+                return response()->json($result);
+            }
+
+            Log::warning('Gemini ephemeral token issuance failed', [
+                'status' => $response->status(),
+                'body' => mb_substr($response->body(), 0, 300),
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('Gemini ephemeral token exception', ['error' => $e->getMessage()]);
+        }
+
+        return response()->json([
+            'error' => 'Live voice ephemeral token service is currently unavailable.',
+        ], 503);
     }
 
     public function chat(Request $request): JsonResponse
@@ -69,7 +92,7 @@ class JujuAssistantController extends Controller
             'workspace_id' => ['nullable'],
             'confirmed_action' => ['nullable', 'array'],
             'context' => ['nullable', 'array'],
-            'voice' => ['nullable', 'string'],
+            'voice' => ['nullable', 'string', Rule::in(config('juju_persona.allowed_voices', ['Aoede']))],
             'synthesize_audio' => ['nullable', 'boolean'],
         ]);
 
@@ -104,10 +127,10 @@ class JujuAssistantController extends Controller
         $isMalayalam = (bool) preg_match('/[\x{0D00}-\x{0D7F}]/u', $message);
 
         // -------------------------------------------------------------
-        // 0. ASSISTANT PERSONA SWITCHING ("reply like siri", "switch to google", "reply like alexa")
+        // 0. ASSISTANT PERSONA SWITCHING (only explicit standalone commands)
         // -------------------------------------------------------------
-        if (preg_match('/(?:reply|speak|talk|sound|switch|be|change|set)\s*(?:to|like|as)?\s*(google|siri|alexa|juju)/i', $lower, $pm) ||
-            preg_match('/(?:reply|talk|speak)\s*like\s*google\s*and\s*siri\s*and\s*alexa/i', $lower)) {
+        if (preg_match('/^(?:please\s+|hey\s+juju[,:\s]+)?(?:reply|speak|talk|sound|switch|change|set)(?:\s+(?:persona|style|mode|voice))?\s+(?:to|like|as)\s+(google|siri|alexa|juju)(?:\s+(?:style|mode|assistant))?[?!.]*$/i', $lower, $pm) ||
+            preg_match('/^(?:please\s+)?(?:reply|talk|speak)\s+like\s+google\s+and\s+siri\s+and\s+alexa[?!.]*$/i', $lower)) {
             $requestedPersona = ! empty($pm[1]) ? strtolower($pm[1]) : 'google';
             $personaReplies = [
                 'google' => [
@@ -168,9 +191,9 @@ class JujuAssistantController extends Controller
             if ($isExplicitWakeUpCall) {
                 $wsName = $workspace?->name ?? 'your workspace';
                 $pendingTasks = Task::where(function ($query) use ($user) {
-                        $query->where('user_id', $user->id)
-                            ->orWhereHas('project', fn ($q) => $q->where('user_id', $user->id));
-                    })
+                    $query->where('user_id', $user->id)
+                        ->orWhereHas('project', fn ($q) => $q->where('user_id', $user->id));
+                })
                     ->when($workspace, function ($q) use ($workspace) {
                         $q->where(function ($sub) use ($workspace) {
                             $sub->where('workspace_id', $workspace->id)
@@ -196,11 +219,11 @@ class JujuAssistantController extends Controller
                         : "Good morning. Wake-up call: You have {$pendingTasks} pending tasks in {$wsName}. Ready.";
                     $speak = $reply;
                 } elseif ($isMalayalam) {
-                    $reply = "എടാ മോനേ! ഗുഡ് മോർണിംഗ്! ഇതാ നിങ്ങളുടെ wake-up call: {$wsName}-ൽ നിങ്ങൾക്ക് {$pendingTasks} പെൻഡിംഗ് ടാസ്ക്കുകൾ ഉണ്ട്. പറയൂ, ഞാൻ എങ്ങനെ സഹായിക്കണം?";
-                    $speak = "എടാ മോനേ! ഗുഡ് മോർണിംഗ്! ഇതാ വേക്ക്-അപ്പ് കോൾ. {$wsName}-ൽ {$pendingTasks} പെൻഡിംഗ് ടാസ്ക്കുകൾ ഉണ്ട്. പറയൂ, എന്താണ് ചെയ്യേണ്ടത്?";
+                    $reply = "ഗുഡ് മോർണിംഗ്! ഇതാ നിങ്ങളുടെ wake-up call: {$wsName}-ൽ {$pendingTasks} പെൻഡിംഗ് ടാസ്ക്കുകൾ ഉണ്ട്. പറയൂ, എന്താണ് ആദ്യം നോക്കേണ്ടത്?";
+                    $speak = "ഗുഡ് മോർണിംഗ്. {$wsName}-ൽ {$pendingTasks} പെൻഡിംഗ് ടാസ്ക്കുകൾ ഉണ്ട്. പറയൂ, എന്താണ് ആദ്യം നോക്കേണ്ടത്?";
                 } else {
-                    $reply = "Eda mone! Good morning! Here is your wake-up call: You have {$pendingTasks} pending tasks in {$wsName}. How can I assist you?";
-                    $speak = "Eda mone! Good morning! Wake-up call: You have {$pendingTasks} pending tasks in {$wsName}. How can I assist you?";
+                    $reply = "Good morning. You have {$pendingTasks} pending tasks in {$wsName}. Where would you like to start?";
+                    $speak = "Good morning. You have {$pendingTasks} pending tasks in {$wsName}. Where would you like to start?";
                 }
             } elseif ($persona === 'google' || preg_match('/^(?:hey|hi|hello|ok|okay)?\s*google[?!.]*$/i', $message)) {
                 $reply = $isMalayalam ? 'പറയൂ, ഞാൻ എങ്ങനെ സഹായിക്കണം?' : 'Hi, how can I help?';
@@ -212,10 +235,10 @@ class JujuAssistantController extends Controller
                 $reply = $isMalayalam ? 'അതെ, എന്താണ് ചെയ്യേണ്ടത്?' : 'Yes, ready.';
                 $speak = $reply;
             } elseif ($isFriendWake) {
-                $reply = $isMalayalam ? 'എടാ മോനേ! പറയൂ, ഞാൻ ഇവിടെയുണ്ട്. എന്താണ് ചെയ്യേണ്ടത്?' : "Eda mone! I'm here, how can I help you?";
+                $reply = $isMalayalam ? 'പറയൂ, ഞാൻ ഇവിടെയുണ്ട്. എന്താണ് ചെയ്യേണ്ടത്?' : "I'm here. What are we working on?";
                 $speak = $reply;
             } else {
-                $reply = $isMalayalam ? 'എടാ മോനേ! പറയൂ, ഞാൻ എങ്ങനെ സഹായിക്കണം?' : 'Eda mone! Yes, how can I help you?';
+                $reply = $isMalayalam ? 'അതെ, പറയൂ. ഞാൻ എങ്ങനെ സഹായിക്കണം?' : "I'm listening. How can I help?";
                 $speak = $reply;
             }
 
@@ -234,6 +257,7 @@ class JujuAssistantController extends Controller
         if (preg_match('/^(?:eda\s+)?(?:entha|entharu|enth)\s*paripadi[?!.]*$/iu', $message) ||
             preg_match('/^(?:എടാ\s+)?എന്താ(?:ണ്)?\s*പരിപാടി[?!.]*$/u', $message)) {
             $reply = 'പ്രത്യേകിച്ച് ഒന്നുമില്ല, പറയൂ എന്താ വിശേഷം?';
+
             return $this->formatChatResponse([
                 'reply' => $reply,
                 'action_performed' => 'kerala_greeting',
@@ -246,6 +270,7 @@ class JujuAssistantController extends Controller
         if (preg_match('/^(?:can|could|please)?\s*(?:you\s*)?(?:check|review|look\s*at)\s*(?:my|the|this)?\s*code[?!.]*$/i', $message) ||
             preg_match('/^(?:code\s*(?:onnu\s*)?(?:check|review)\s*(?:cheyyamo|cheyyumo|nokkamo)|കോഡ്\s*(?:ഒന്ന്\s*)?(?:നോക്കാമോ|പരിശോധിക്കാമോ|ചെക്ക്\s*ചെയ്യുമോ))[?!.]*$/iu', $message)) {
             $reply = 'Sure! Code അയക്കൂ, നമുക്ക് പരിശോധിക്കാം.';
+
             return $this->formatChatResponse([
                 'reply' => $reply,
                 'action_performed' => 'code_review_offer',
@@ -276,8 +301,8 @@ class JujuAssistantController extends Controller
                 : "Got it! I will remember that: \"{$memoryText}\".";
 
             $speak = $isMalayalam
-                ? "തീർച്ചയായും, ഞാൻ ഇത് ഓർത്തു വെക്കാം."
-                : "Got it, I will remember that.";
+                ? 'തീർച്ചയായും, ഞാൻ ഇത് ഓർത്തു വെക്കാം.'
+                : 'Got it, I will remember that.';
 
             return $this->formatChatResponse([
                 'reply' => $reply,
@@ -341,9 +366,14 @@ class JujuAssistantController extends Controller
             ]);
         }
 
-        $hasFriendSlang = (bool) preg_match('/(?:^|\b)(?:machu|machane|machaane|bro|mwonu|mwone|eda|machuu|മച്ചൂ|മച്ചാനേ|ബ്രോ|മോനേ|മോനെ|എടാ)(?:\b|$)/iu', $message);
-        $hasKeralaGreeting = (bool) preg_match('/(?:സുഖമാണോ|സുഖം തന്നെയല്ലേ|സുഖമായിരിക്കുന്നുവോ|വിശേഷം|വിശേഷങ്ങൾ|സീനുണ്ടോ|സീനില്ല|എന്തൊക്കെയുണ്ട്|sukhamano|vishesham|enthundu|scene undo)/iu', $message) ||
-            preg_match('/^(?:ഹായ്|ഹലോ|നമസ്കാരം)[\s!.]*$/u', $message);
+        $wordCount = count(preg_split('/\s+/u', trim($message), -1, PREG_SPLIT_NO_EMPTY));
+        $hasActionIntent = (bool) preg_match('/\b(?:create|add|new|mark|complete|finish|done|delete|remove|update|log|record|hours?|mins?|minutes?|tasks?|projects?|reports?|bugs?|switch|show|list|summarize|summary|overdue|due|priority|remember|forget)\b/iu', $message)
+            || ($isMalayalam && preg_match('/(?:ഉണ്ടാക്കൂ|ചെയ്യൂ|ചെയ്യ്|പൂർത്തിയാക്കൂ|കാണിക്കൂ|റിപ്പോർട്ട്|ലോഗ്|മാറ്റൂ|ഓർത്തു|ഡിലീറ്റ്)/u', $message));
+        $isShortGreeting = $wordCount <= 6 && ! $hasActionIntent;
+
+        $hasFriendSlang = $isShortGreeting && (bool) preg_match('/(?:^|\b)(?:machu|machane|machaane|bro|mwonu|mwone|eda|machuu|മച്ചൂ|മച്ചാനേ|ബ്രോ|മോനേ|മോനെ|എടാ)(?:\b|$)/iu', $message);
+        $hasKeralaGreeting = $isShortGreeting && ((bool) preg_match('/(?:സുഖമാണോ|സുഖം തന്നെയല്ലേ|സുഖമായിരിക്കുന്നുവോ|വിശേഷം|വിശേഷങ്ങൾ|സീനുണ്ടോ|സീനില്ല|എന്തൊക്കെയുണ്ട്|sukhamano|vishesham|enthundu|scene undo)/iu', $message) ||
+            preg_match('/^(?:ഹായ്|ഹലോ|നമസ്കാരം)[\s!.,?]*$/u', $message));
 
         if ($hasFriendSlang || $hasKeralaGreeting) {
             $prefix = Str::contains($message, 'നമസ്കാരം') ? 'നമസ്കാരം! ' : 'ഹായ്! ';
@@ -387,6 +417,7 @@ class JujuAssistantController extends Controller
                     $project = null;
                     if ($projectName) {
                         $project = Project::where('user_id', $user->id)
+                            ->when($workspace, fn ($q) => $q->where('workspace_id', $workspace->id))
                             ->where('name', 'like', "%{$projectName}%")
                             ->first();
                     }
@@ -660,10 +691,15 @@ class JujuAssistantController extends Controller
             $isCreateTask = true;
             $rawP = ! empty($matches[1]) ? mb_strtolower($matches[1]) : null;
             if ($rawP) {
-                if (in_array($rawP, ['അടിയന്തിര', 'urgent'])) $explicitPriority = 'urgent';
-                elseif (in_array($rawP, ['ഹൈ', 'പ്രധാന', 'high'])) $explicitPriority = 'high';
-                elseif (in_array($rawP, ['ലോ', 'low'])) $explicitPriority = 'low';
-                else $explicitPriority = 'medium';
+                if (in_array($rawP, ['അടിയന്തിര', 'urgent'])) {
+                    $explicitPriority = 'urgent';
+                } elseif (in_array($rawP, ['ഹൈ', 'പ്രധാന', 'high'])) {
+                    $explicitPriority = 'high';
+                } elseif (in_array($rawP, ['ലോ', 'low'])) {
+                    $explicitPriority = 'low';
+                } else {
+                    $explicitPriority = 'medium';
+                }
             }
             $cleanRemainder = trim($matches[2] ?? '');
             $cleanRemainder = trim(preg_replace('/^(?:ആഡ്|ക്രിയേറ്റ്|ഉണ്ടാക്കൂ|ചേർക്കൂ|സെറ്റ്)?\s*(?:ചെയ്യ്|ചെയ്യുക|ചെയ്യുമോ|ചെയ്യാം|ചെയ്യൂ|ചെയ്യട്ടെ)?[:\-]?\s*/iu', '', $cleanRemainder));
@@ -892,7 +928,7 @@ class JujuAssistantController extends Controller
                 ? "{$workspace->name} ലെ എല്ലാ ടാസ്ക്കുകളും പൂർത്തിയായി! നിങ്ങൾക്ക് ഇപ്പോൾ പെൻഡിംഗ് ടാസ്ക്കുകൾ ഒന്നുമില്ല. അടിപൊളി!"
                 : "All tasks in {$workspace->name} are completed! You have no open tasks. Great work!";
             $speak = $isMalayalam
-                ? "എല്ലാ ടാസ്ക്കുകളും പൂർത്തിയായി. പെൻഡിംഗ് ടാസ്ക്കുകൾ ഒന്നുമില്ല."
+                ? 'എല്ലാ ടാസ്ക്കുകളും പൂർത്തിയായി. പെൻഡിംഗ് ടാസ്ക്കുകൾ ഒന്നുമില്ല.'
                 : $reply;
 
             return $this->formatChatResponse([
@@ -994,7 +1030,7 @@ class JujuAssistantController extends Controller
                     ? "\"{$term}\" എന്ന പേരിൽ ഒരു പെൻഡിംഗ് ടാസ്ക് കണ്ടെത്താനായില്ല. ടാസ്കിന്റെ പേര് ഒന്നുകൂടി വ്യക്തമാക്കാമോ?"
                     : "I couldn't find an open task matching \"{$term}\". Could you clarify the task title?";
                 $notFoundSpeak = $isMalayalam
-                    ? "ആ പേരിൽ ഒരു പെൻഡിംഗ് ടാസ്ക് കണ്ടെത്താനായില്ല."
+                    ? 'ആ പേരിൽ ഒരു പെൻഡിംഗ് ടാസ്ക് കണ്ടെത്താനായില്ല.'
                     : 'I could not find an open task matching that title.';
 
                 return $this->formatChatResponse([
@@ -1662,13 +1698,13 @@ class JujuAssistantController extends Controller
             ]);
         }
 
-        // General natural language response
+        // General clean natural language fallback (no raw markdown dumps)
         if ($isMalayalam) {
-            $reply = "നിങ്ങൾ ചോദിച്ചത്: \"{$message}\".\n\nഎനിക്ക് **{$workspace->name}** വർക്ക്സ്പേസിൽ താഴെ പറയുന്ന കാര്യങ്ങൾ ചെയ്യാൻ കഴിയും:\n• **ടാസ്ക്കുകൾ നിർമ്മിക്കുക അല്ലെങ്കിൽ പൂർത്തിയാക്കുക**\n• **വർക്ക് ലോഗുകളും സമയവും രേഖപ്പെടുത്തുക**\n• **ഓട്ടോമേറ്റഡ് റിപ്പോർട്ടുകൾ തയ്യാറാക്കുക**\n• **കമ്പനി വർക്ക്സ്പേസ് മാറ്റുക**";
-            $speak = "{$workspace->name} ൽ ടാസ്ക്കുകൾ, പ്രൊജക്റ്റുകൾ, വർക്ക് ലോഗുകൾ എന്നിവ കൈകാര്യം ചെയ്യാൻ ഞാൻ തയ്യാറാണ്.";
+            $reply = "അത് എനിക്ക് വ്യക്തമായില്ല. {$workspace->name}-ൽ ടാസ്ക് ഉണ്ടാക്കാനും, വർക്ക് ലോഗ് ചേർക്കാനും, റിപ്പോർട്ട് തയ്യാറാക്കാനും, പ്രൊജക്റ്റ് സ്റ്റാറ്റസ് നോക്കാനും പറയാം.";
+            $speak = $reply;
         } else {
-            $reply = "I understand you asked: \"{$message}\".\n\nI can execute actions across **{$workspace->name}**, including:\n• **Create or complete tasks**: *\"create task Review security fixes in General\"*\n• **Time & Work logs**: *\"record 45 minutes on backend API\"*\n• **Automated reports**: *\"generate report for today\"*\n• **Company switching**: *\"switch to External Company\"*";
-            $speak = "I'm ready to assist with tasks, projects, work logs, and company reports in {$workspace->name}.";
+            $reply = "I didn't catch an action there. In {$workspace->name}, you can ask me to create or finish tasks, log time, check bugs or project status, or generate today's report.";
+            $speak = $reply;
         }
 
         return $this->formatChatResponse([
@@ -1679,127 +1715,100 @@ class JujuAssistantController extends Controller
 
     public function aiStatus(): JsonResponse
     {
-        $groq = app(GroqService::class);
-        $gemini = app(GeminiService::class);
-        $ollama = app(OllamaService::class);
+        $payload = Cache::remember('juju_ai_provider_status', 45, function (): array {
+            $groq = app(GroqService::class);
+            $gemini = app(GeminiService::class);
+            $ollama = app(OllamaService::class);
 
-        $groqStatus = $groq->checkConnection();
-        $geminiStatus = $gemini->checkConnection();
-        $ollamaStatus = $ollama->checkConnection();
+            $groqStatus = $groq->checkConnection();
+            $geminiStatus = $gemini->checkConnection();
+            $ollamaStatus = $ollama->checkConnection();
 
-        $activeProvider = $groqStatus['connected'] ? 'groq' : ($geminiStatus['connected'] ? 'gemini' : ($ollamaStatus['connected'] ? 'ollama' : 'local'));
-        $activeModel = $groqStatus['connected'] ? $groqStatus['model'] : ($geminiStatus['connected'] ? $geminiStatus['model'] : ($ollamaStatus['connected'] ? $ollamaStatus['model'] : 'Local Executive Engine'));
+            $activeProvider = $groqStatus['connected'] ? 'groq' : ($geminiStatus['connected'] ? 'gemini' : ($ollamaStatus['connected'] ? 'ollama' : 'local'));
+            $activeModel = $groqStatus['connected'] ? $groqStatus['model'] : ($geminiStatus['connected'] ? $geminiStatus['model'] : ($ollamaStatus['connected'] ? $ollamaStatus['model'] : 'Local Executive Engine'));
 
-        return response()->json([
-            'configured' => $groqStatus['configured'] || $geminiStatus['configured'] || $ollamaStatus['configured'],
-            'connected' => $groqStatus['connected'] || $geminiStatus['connected'] || $ollamaStatus['connected'],
-            'active_provider' => $activeProvider,
-            'model' => $activeModel,
-            'message' => $groqStatus['connected'] ? $groqStatus['message'] : ($geminiStatus['connected'] ? $geminiStatus['message'] : ($ollamaStatus['connected'] ? $ollamaStatus['message'] : 'Local Executive Engine active')),
-            'groq' => $groqStatus,
-            'gemini' => $geminiStatus,
-            'ollama' => $ollamaStatus,
-        ]);
+            return [
+                'configured' => $groqStatus['configured'] || $geminiStatus['configured'] || $ollamaStatus['configured'],
+                'connected' => $groqStatus['connected'] || $geminiStatus['connected'] || $ollamaStatus['connected'],
+                'active_provider' => $activeProvider,
+                'model' => $activeModel,
+                'message' => $groqStatus['connected'] ? $groqStatus['message'] : ($geminiStatus['connected'] ? $geminiStatus['message'] : ($ollamaStatus['connected'] ? $ollamaStatus['message'] : 'Local Executive Engine active')),
+                'groq' => $groqStatus,
+                'gemini' => $geminiStatus,
+                'ollama' => $ollamaStatus,
+            ];
+        });
+
+        return response()->json($payload);
     }
 
     public function updateAiConfig(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'api_key' => ['required', 'string', 'min:8'],
-            'model' => ['nullable', 'string', 'max:50'],
-            'provider' => ['nullable', 'string', 'in:groq,gemini,ollama,auto'],
+        $request->validate([
+            'api_key' => ['required', 'string', 'min:8', 'max:256', 'regex:/^[^\r\n]+$/'],
+            'model' => ['nullable', 'string', 'max:80', 'regex:/^[a-zA-Z0-9._:\/-]+$/'],
+            'provider' => ['nullable', 'string', 'in:groq,gemini,ollama'],
         ]);
 
-        $key = trim($validated['api_key']);
-        $provider = $validated['provider'] ?? (str_starts_with($key, 'gsk_') ? 'groq' : 'gemini');
-
-        $envFile = base_path('.env');
-        $content = file_exists($envFile) ? file_get_contents($envFile) : '';
-
-        if ($provider === 'groq') {
-            $model = trim($validated['model'] ?? config('services.groq.model', 'openai/gpt-oss-120b'));
-            if (preg_match('/^GROQ_API_KEY=.*/m', $content)) {
-                $content = preg_replace('/^GROQ_API_KEY=.*/m', "GROQ_API_KEY={$key}", $content);
-            } else {
-                $content .= "\nGROQ_API_KEY={$key}";
-            }
-            if (preg_match('/^GROQ_MODEL=.*/m', $content)) {
-                $content = preg_replace('/^GROQ_MODEL=.*/m', "GROQ_MODEL={$model}", $content);
-            } else {
-                $content .= "\nGROQ_MODEL={$model}";
-            }
-            config(['services.groq.api_key' => $key, 'services.groq.model' => $model]);
-        } elseif ($provider === 'ollama') {
-            $model = trim($validated['model'] ?? config('services.ollama.model', 'gpt-oss:120b'));
-            if (preg_match('/^OLLAMA_API_KEY=.*/m', $content)) {
-                $content = preg_replace('/^OLLAMA_API_KEY=.*/m', "OLLAMA_API_KEY={$key}", $content);
-            } else {
-                $content .= "\nOLLAMA_API_KEY={$key}";
-            }
-            if (preg_match('/^OLLAMA_MODEL=.*/m', $content)) {
-                $content = preg_replace('/^OLLAMA_MODEL=.*/m', "OLLAMA_MODEL={$model}", $content);
-            } else {
-                $content .= "\nOLLAMA_MODEL={$model}";
-            }
-            config(['services.ollama.api_key' => $key, 'services.ollama.model' => $model]);
-        } else {
-            $model = trim($validated['model'] ?? config('services.gemini.model', 'gemini-2.5-flash'));
-            if (preg_match('/^GEMINI_API_KEY=.*/m', $content)) {
-                $content = preg_replace('/^GEMINI_API_KEY=.*/m', "GEMINI_API_KEY={$key}", $content);
-            } else {
-                $content .= "\nGEMINI_API_KEY={$key}";
-            }
-            if (preg_match('/^GEMINI_MODEL=.*/m', $content)) {
-                $content = preg_replace('/^GEMINI_MODEL=.*/m', "GEMINI_MODEL={$model}", $content);
-            } else {
-                $content .= "\nGEMINI_MODEL={$model}";
-            }
-            config(['services.gemini.api_key' => $key, 'services.gemini.model' => $model]);
-        }
-
-        if (file_exists($envFile)) {
-            file_put_contents($envFile, $content);
-        }
-
+        // Never mutate .env on disk from HTTP requests (prevents env/config injection
+        // and multi-worker drift). Manage credentials via server environment variables.
         return response()->json([
-            'message' => ucfirst($provider).' AI configuration updated successfully.',
-            'status' => $this->aiStatus()->getData(),
-        ]);
+            'message' => 'Runtime .env modification is disabled for security. Update GEMINI_API_KEY, GROQ_API_KEY, or OLLAMA_API_KEY in the server environment and reload configuration.',
+        ], 422);
     }
 
     private function executeConfirmedAction($user, $workspace, array $action): JsonResponse
     {
         $type = $action['action'] ?? '';
         if ($type === 'delete_project') {
-            $project = Project::where('user_id', $user->id)->find($action['project_id']);
-            if ($project) {
-                $name = $project->name;
-                $project->delete();
+            $project = Project::where('user_id', $user->id)
+                ->when($workspace, fn ($q) => $q->where('workspace_id', $workspace->id))
+                ->find($action['project_id'] ?? null);
 
+            if (! $project) {
                 return response()->json([
-                    'reply' => "Deleted project \"{$name}\" as confirmed.",
-                    'speak' => 'Project deleted.',
-                ]);
+                    'reply' => 'That project could not be found in the active workspace.',
+                    'speak' => 'That project could not be found.',
+                ], 404);
             }
+
+            $name = $project->name;
+            $project->delete();
+
+            return $this->formatChatResponse([
+                'reply' => "Deleted project \"{$name}\".",
+                'action_performed' => 'delete_project',
+                'speak' => "Deleted project {$name}.",
+            ]);
         }
 
         if ($type === 'delete_task') {
-            $task = Task::whereHas('project', fn ($q) => $q->where('user_id', $user->id))->find($action['task_id']);
-            if ($task) {
-                $title = $task->title;
-                $task->delete();
+            $task = Task::whereHas('project', function ($q) use ($user, $workspace): void {
+                $q->where('user_id', $user->id)
+                    ->when($workspace, fn ($wq) => $wq->where('workspace_id', $workspace->id));
+            })->find($action['task_id'] ?? null);
 
+            if (! $task) {
                 return response()->json([
-                    'reply' => "Deleted task \"{$title}\" as confirmed.",
-                    'speak' => 'Task deleted.',
-                ]);
+                    'reply' => 'That task could not be found in the active workspace.',
+                    'speak' => 'That task could not be found.',
+                ], 404);
             }
+
+            $title = $task->title;
+            $task->delete();
+
+            return $this->formatChatResponse([
+                'reply' => "Deleted task \"{$title}\".",
+                'action_performed' => 'delete_task',
+                'speak' => "Deleted task {$title}.",
+            ]);
         }
 
         return response()->json([
-            'reply' => 'Action completed successfully.',
-            'speak' => 'Confirmed and completed.',
-        ]);
+            'reply' => 'No supported action was specified.',
+            'speak' => 'No supported action was specified.',
+        ], 422);
     }
 
     /**
@@ -1858,8 +1867,10 @@ class JujuAssistantController extends Controller
             return null;
         }
 
-        $resolvedVoice = trim((string) ($voice ?: config('services.gemini.voice', 'Aoede')));
-        $cacheKey = 'tts_neural_' . md5($resolvedVoice . '|' . $speechSnippet);
+        $allowedVoices = config('juju_persona.allowed_voices', ['Aoede']);
+        $candidateVoice = trim((string) ($voice ?: config('juju_persona.default_voice', 'Aoede')));
+        $resolvedVoice = in_array($candidateVoice, $allowedVoices, true) ? $candidateVoice : 'Aoede';
+        $cacheKey = 'tts_neural_'.md5($resolvedVoice.'|'.$speechSnippet);
         try {
             $cached = Cache::store('file')->get($cacheKey);
             if ($cached && ! empty($cached['audio'])) {
@@ -1867,6 +1878,12 @@ class JujuAssistantController extends Controller
             }
         } catch (\Throwable) {
             // ignore cache lookup errors
+        }
+
+        // Short circuit-breaker cooldown prevents repeated 429/timeout stalls
+        $cooldownKey = 'tts_provider_cooldown';
+        if (Cache::get($cooldownKey)) {
+            return null;
         }
 
         // Chunk text up to 480 characters each for clean pacing
@@ -1877,121 +1894,129 @@ class JujuAssistantController extends Controller
             $sentences = preg_split('/(?<=[.!?।\n])\s+/u', $speechSnippet, -1, PREG_SPLIT_NO_EMPTY);
             $curr = '';
             foreach ($sentences as $s) {
-                if (mb_strlen($curr . ' ' . $s) <= 480) {
-                    $curr = trim($curr . ' ' . $s);
+                if (mb_strlen($curr.' '.$s) <= 480) {
+                    $curr = trim($curr.' '.$s);
                 } else {
                     if (! empty($curr)) {
                         $chunks[] = $curr;
                     }
-                    $curr = $s;
+                    $curr = mb_substr($s, 0, 480);
                 }
             }
             if (! empty($curr)) {
                 $chunks[] = $curr;
             }
             if (empty($chunks)) {
-                $chunks = [$speechSnippet];
+                $chunks = [mb_substr($speechSnippet, 0, 480)];
             }
         }
 
         $hasMalayalam = (bool) preg_match('/[\x{0D00}-\x{0D7F}]/u', $speechSnippet);
 
-        // 1. Primary Engine: High-fidelity Neural Audio (Gemini 3.8 Flash TTS / Lite TTS)
-        $geminiKey = config('services.gemini.api_key', env('GEMINI_API_KEY'));
-        $ttsModel = config('services.gemini.tts_model', env('GEMINI_TTS_MODEL', 'gemini-3.8-flash-tts'));
-        if (! empty($geminiKey)) {
+        // 1. Primary Engine: High-fidelity Neural Audio (Gemini TTS)
+        $geminiKey = config('services.gemini.api_key');
+        $ttsModel = config('services.gemini.tts_model', 'gemini-3.8-flash-tts');
+        if (! empty($geminiKey) && $geminiKey !== 'null') {
             $modelsToTry = array_values(array_unique([$ttsModel, 'gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']));
             foreach ($modelsToTry as $candidateModel) {
-                try {
-                    $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$candidateModel}:generateContent?key={$geminiKey}";
+                $audioParts = [];
+                $mimeType = 'audio/wav';
+                $failed = false;
 
-                    $res = Http::withoutVerifying()
-                        ->timeout(12)
-                        ->withHeaders([
-                            'Content-Type' => 'application/json',
-                            'x-goog-api-key' => $geminiKey,
-                        ])
-                        ->post($endpoint, [
-                            'contents' => [
-                                ['parts' => [['text' => $speechSnippet]]],
-                            ],
-                            'generationConfig' => [
-                                'responseModalities' => ['AUDIO'],
-                                'speechConfig' => [
-                                    'voiceConfig' => [
-                                        'prebuiltVoiceConfig' => ['voiceName' => $resolvedVoice],
+                foreach ($chunks as $chunk) {
+                    try {
+                        $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$candidateModel}:generateContent";
+
+                        $res = Http::timeout(8)
+                            ->withHeaders([
+                                'Content-Type' => 'application/json',
+                                'x-goog-api-key' => $geminiKey,
+                            ])
+                            ->post($endpoint, [
+                                'contents' => [
+                                    ['parts' => [['text' => $chunk]]],
+                                ],
+                                'generationConfig' => [
+                                    'responseModalities' => ['AUDIO'],
+                                    'speechConfig' => [
+                                        'voiceConfig' => [
+                                            'prebuiltVoiceConfig' => ['voiceName' => $resolvedVoice],
+                                        ],
                                     ],
                                 ],
-                            ],
-                        ]);
+                            ]);
 
-                    if ($res->successful()) {
-                        $parts = $res->json('candidates.0.content.parts') ?? [];
-                        foreach ($parts as $p) {
-                            if (! empty($p['inlineData']['data'])) {
-                                $result = [
-                                    'audio' => $p['inlineData']['data'],
-                                    'mime_type' => $p['inlineData']['mimeType'] ?? 'audio/wav',
-                                    'engine' => 'gemini_neural_voice',
-                                    'voice' => $resolvedVoice,
-                                ];
-                                try {
-                                    Cache::store('file')->put($cacheKey, $result, 86400 * 7);
-                                } catch (\Throwable) {}
-
-                                return $result;
+                        if ($res->successful()) {
+                            $parts = $res->json('candidates.0.content.parts') ?? [];
+                            $chunkAudio = null;
+                            foreach ($parts as $p) {
+                                if (! empty($p['inlineData']['data'])) {
+                                    $chunkAudio = $p['inlineData']['data'];
+                                    $mimeType = $p['inlineData']['mimeType'] ?? $mimeType;
+                                    break;
+                                }
                             }
+                            if ($chunkAudio) {
+                                $audioParts[] = $chunkAudio;
+                            } else {
+                                $failed = true;
+                                break;
+                            }
+                        } else {
+                            if ($res->status() === 429) {
+                                Cache::put($cooldownKey, true, now()->addSeconds(60));
+                            }
+                            Log::warning('Gemini audio generation non-200 on '.$candidateModel, [
+                                'status' => $res->status(),
+                                'body' => mb_substr($res->body(), 0, 300),
+                            ]);
+                            $failed = true;
+                            break;
                         }
-                    } else {
-                        Log::warning('Gemini audio generation non-200 on ' . $candidateModel, [
-                            'status' => $res->status(),
-                            'body' => mb_substr($res->body(), 0, 300),
-                        ]);
+                    } catch (\Throwable $e) {
+                        Log::warning('Gemini audio generation error on '.$candidateModel, ['error' => $e->getMessage()]);
+                        $failed = true;
+                        break;
                     }
-                } catch (\Throwable $e) {
-                    Log::warning('Gemini audio generation error on ' . $candidateModel, ['error' => $e->getMessage()]);
+                }
+
+                if (! $failed && ! empty($audioParts)) {
+                    $result = [
+                        'audio' => count($audioParts) === 1 ? $audioParts[0] : $audioParts,
+                        'mime_type' => $mimeType,
+                        'engine' => 'gemini_neural_voice',
+                        'voice' => $resolvedVoice,
+                    ];
+                    try {
+                        Cache::store('file')->put($cacheKey, $result, 86400 * 7);
+                    } catch (\Throwable) {
+                    }
+
+                    return $result;
                 }
             }
         }
 
-        // 2. Secondary Neural Fallback: Sarvam AI Bulbul (World-class Malayalam & Indian English)
-        $sarvamKey = config('services.sarvam.api_key', env('SARVAM_API_KEY'));
-        if (! empty($sarvamKey)) {
+        // 2. Secondary Neural Fallback: Sarvam AI Bulbul (uses configured speaker/model)
+        $sarvamKey = config('services.sarvam.api_key');
+        if (! empty($sarvamKey) && $sarvamKey !== 'null') {
             try {
                 $targetLang = $hasMalayalam ? 'ml-IN' : 'en-IN';
-                $speaker = $hasMalayalam ? 'kavitha' : 'shubh';
+                $sarvamModel = config('services.sarvam.model', 'bulbul:v3');
+                $speaker = config('services.sarvam.speaker', 'meera');
 
-                // Try modern Sarvam v3 API payload
-                $response = Http::withoutVerifying()
-                    ->timeout(10)
+                $response = Http::timeout(8)
                     ->withHeaders([
                         'api-subscription-key' => $sarvamKey,
                         'Content-Type' => 'application/json',
                     ])
                     ->post('https://api.sarvam.ai/text-to-speech', [
-                        'text' => mb_substr($speechSnippet, 0, 2000),
-                        'language_code' => $targetLang,
+                        'inputs' => $chunks,
+                        'target_language_code' => $targetLang,
                         'speaker' => $speaker,
-                        'model' => 'bulbul:v3',
-                        'pace' => 1.05,
+                        'model' => $sarvamModel,
+                        'pace' => 1.02,
                     ]);
-
-                // If text parameter failed with 422, try inputs parameter array
-                if (! $response->successful()) {
-                    $response = Http::withoutVerifying()
-                        ->timeout(10)
-                        ->withHeaders([
-                            'api-subscription-key' => $sarvamKey,
-                            'Content-Type' => 'application/json',
-                        ])
-                        ->post('https://api.sarvam.ai/text-to-speech', [
-                            'inputs' => [$speechSnippet],
-                            'target_language_code' => $targetLang,
-                            'speaker' => $speaker,
-                            'model' => 'bulbul:v3',
-                            'pace' => 1.05,
-                        ]);
-                }
 
                 if ($response->successful()) {
                     $audios = $response->json('audios') ?? ($response->json('audio') ? [$response->json('audio')] : []);
@@ -2003,7 +2028,8 @@ class JujuAssistantController extends Controller
                         ];
                         try {
                             Cache::store('file')->put($cacheKey, $result, 86400 * 7);
-                        } catch (\Throwable) {}
+                        } catch (\Throwable) {
+                        }
 
                         return $result;
                     }
@@ -2013,26 +2039,28 @@ class JujuAssistantController extends Controller
             }
         }
 
+        Cache::put($cooldownKey, true, now()->addSeconds(30));
+
         return null;
     }
 
     /**
-     * Format chat responses and attach synthesized audio when requested for single-roundtrip instant audio playback.
+     * Format chat responses with cleanly separated display (`reply`) and spoken (`speak`) text.
+     * TTS synthesis is opt-in per request so chat replies never stall on upstream audio latency.
      */
     protected function formatChatResponse(array $payload): JsonResponse
     {
-        $replyText = $payload['reply'] ?? '';
-        $existingSpeak = $payload['speak'] ?? '';
+        $replyText = (string) ($payload['reply'] ?? '');
+        $existingSpeak = (string) ($payload['speak'] ?? '');
 
-        // If speak is missing or just a tiny placeholder while reply has detail, prepare clean speech text from reply
         if (empty($existingSpeak) || (mb_strlen($replyText) > 40 && mb_strlen($existingSpeak) < 12)) {
             $payload['speak'] = $this->prepareSpeechText($replyText, 25);
         }
 
-        if (request()->boolean('synthesize_audio', true)) {
+        if (request()->boolean('synthesize_audio', false)) {
             $textToSpeak = $payload['speak'] ?? $replyText;
             if (! empty($textToSpeak)) {
-                $voice = request()->input('voice', 'Aoede');
+                $voice = request()->input('voice', config('juju_persona.default_voice', 'Aoede'));
                 $audioResult = $this->synthesizeAudio($textToSpeak, $voice);
                 if ($audioResult) {
                     $payload['audio'] = $audioResult['audio'];
@@ -2046,16 +2074,16 @@ class JujuAssistantController extends Controller
     }
 
     /**
-     * High-fidelity neural TTS with Gemini Aoede neural voice.
+     * High-fidelity neural TTS with allowlisted voice validation.
      */
     public function textToSpeech(Request $request): JsonResponse
     {
         $validated = $request->validate([
             'text' => ['required', 'string', 'max:5000'],
-            'voice' => ['nullable', 'string'],
+            'voice' => ['nullable', 'string', Rule::in(config('juju_persona.allowed_voices', ['Aoede']))],
         ]);
 
-        $audioData = $this->synthesizeAudio($validated['text'], $validated['voice'] ?? 'Aoede');
+        $audioData = $this->synthesizeAudio($validated['text'], $validated['voice'] ?? config('juju_persona.default_voice', 'Aoede'));
         if ($audioData) {
             return response()->json(array_merge(['success' => true], $audioData));
         }

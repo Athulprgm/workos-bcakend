@@ -12,6 +12,7 @@ use App\Models\TestActivity;
 use App\Models\TestBuild;
 use App\Models\User;
 use App\Services\TelegramService;
+use App\Services\TestBuildStatusService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -27,7 +28,10 @@ use Throwable;
 
 class BugController extends Controller
 {
-    public function __construct(private readonly TelegramService $telegram) {}
+    public function __construct(
+        private readonly TelegramService $telegram,
+        private readonly TestBuildStatusService $buildStatus,
+    ) {}
 
     public function index(Request $request): AnonymousResourceCollection
     {
@@ -80,7 +84,11 @@ class BugController extends Controller
 
         $query = Bug::query()
             ->visibleTo($request->user())
-            ->when($filters['project_id'] ?? null, fn (Builder $q, int $projectId) => $q->where('project_id', $projectId));
+            ->when($filters['project_id'] ?? null, fn (Builder $q, int $projectId) => $q->where('project_id', $projectId))
+            ->when(
+                empty($filters['project_id']) && ! $request->user()->isTester() && ($wsId = $this->resolveWorkspaceFilter($request)) !== null,
+                fn (Builder $q) => $q->where('workspace_id', $this->resolveWorkspaceFilter($request))
+            );
 
         $statusCounts = (clone $query)
             ->select('status', DB::raw('count(*) as aggregate'))
@@ -147,7 +155,7 @@ class BugController extends Controller
         if (isset($data['test_build_id']) && ! TestBuild::query()->whereKey($data['test_build_id'])->where('project_id', $project->id)->exists()) {
             throw ValidationException::withMessages(['test_build_id' => 'Choose a test build from this project.']);
         }
-        if ($user->isTester() && isset($data['test_build_id']) && TestBuild::whereKey($data['test_build_id'])->value('tester_id') !== $user->id) {
+        if ($user->isTester() && isset($data['test_build_id']) && (int) TestBuild::whereKey($data['test_build_id'])->value('tester_id') !== (int) $user->id) {
             abort(403, 'You are not assigned to this test build.');
         }
         $module = isset($data['module']) && trim((string) $data['module']) !== ''
@@ -215,6 +223,10 @@ class BugController extends Controller
 
         if ($bug->test_build_id) {
             TestActivity::create(['test_build_id' => $bug->test_build_id, 'user_id' => $user->id, 'event' => 'issue_reported', 'subject' => $bug->title]);
+            $build = TestBuild::find($bug->test_build_id);
+            if ($build) {
+                $this->buildStatus->recalculate($build);
+            }
         }
 
         $this->notifyBug($bug, $user, TelegramService::EVENT_BUG_CREATED, '🐞 New bug reported');
@@ -252,6 +264,7 @@ class BugController extends Controller
 
         $user = $request->user();
 
+        $previousBuildId = $bug->test_build_id;
         $previousStatus = $bug->status;
         $previousPriority = $bug->priority;
         $previousTesterId = $bug->tester_id;
@@ -325,15 +338,21 @@ class BugController extends Controller
 
         $bug = $bug->load(['project', 'tester', 'creator', 'validator', 'githubLinks']);
 
+        if ($previousBuildId && (int) $previousBuildId !== (int) $bug->test_build_id) {
+            TestActivity::create([
+                'test_build_id' => $previousBuildId,
+                'user_id' => $user->id,
+                'event' => 'issue_unlinked',
+                'subject' => $bug->title,
+            ]);
+            if ($oldBuild = TestBuild::find($previousBuildId)) {
+                $this->buildStatus->recalculate($oldBuild);
+            }
+        }
+
         if ($bug->test_build_id && $bug->status !== $previousStatus) {
-            $buildStatus = match ($bug->status) {
-                BugStatus::Fixed => 'ready_for_retest',
-                BugStatus::Retesting => 'retesting',
-                BugStatus::Reopen, BugStatus::NotFixed => 'changes_required',
-                default => null,
-            };
-            if ($buildStatus !== null) {
-                TestBuild::whereKey($bug->test_build_id)->update(['status' => $buildStatus]);
+            if ($build = TestBuild::find($bug->test_build_id)) {
+                $this->buildStatus->recalculate($build);
             }
             TestActivity::create(['test_build_id' => $bug->test_build_id, 'user_id' => $user->id,
                 'event' => match ($bug->status) {
@@ -378,8 +397,13 @@ class BugController extends Controller
         $this->authorize('delete', $bug);
 
         $screenshotPath = $bug->screenshot_path;
+        $testBuildId = $bug->test_build_id;
 
         $bug->delete();
+
+        if ($testBuildId && ($build = TestBuild::find($testBuildId))) {
+            $this->buildStatus->recalculate($build);
+        }
 
         if ($screenshotPath) {
             Storage::disk('local')->delete($screenshotPath);
@@ -486,6 +510,10 @@ class BugController extends Controller
             ->when($filters['status'] ?? null, fn (Builder $q, string $status) => $q->where('status', $status))
             ->when($filters['priority'] ?? null, fn (Builder $q, string $priority) => $q->where('priority', $priority))
             ->when($filters['project_id'] ?? null, fn (Builder $q, int $projectId) => $q->where('project_id', $projectId))
+            ->when(
+                empty($filters['project_id']) && ! $request->user()->isTester() && ($workspaceId = $this->resolveWorkspaceFilter($request)) !== null,
+                fn (Builder $q) => $q->where('workspace_id', $workspaceId)
+            )
             ->when($filters['tester_id'] ?? null, fn (Builder $q, int $testerId) => $q->where('tester_id', $testerId))
             ->when($filters['source'] ?? null, fn (Builder $q, string $source) => $q->where('source', $source));
 
@@ -497,25 +525,36 @@ class BugController extends Controller
 
         if ($term) {
             $trimmedTerm = trim((string) $term);
+            $escapedTerm = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $trimmedTerm);
             $matchedNumber = null;
 
             if (preg_match('/^(?:bug-?|#)?0*(\d{1,9})$/i', $trimmedTerm, $matches)) {
                 $matchedNumber = (int) $matches[1];
             }
 
-            $query->where(function (Builder $inner) use ($trimmedTerm, $matchedNumber): void {
-                $inner->where('title', 'like', "%{$trimmedTerm}%")
-                    ->orWhere('module', 'like', "%{$trimmedTerm}%")
-                    ->orWhere('details', 'like', "%{$trimmedTerm}%")
-                    ->orWhere('testing_notes', 'like', "%{$trimmedTerm}%")
-                    ->orWhere('tester_name', 'like', "%{$trimmedTerm}%")
-                    ->orWhereHas('project', fn (Builder $project) => $project->where('name', 'like', "%{$trimmedTerm}%"));
+            $query->where(function (Builder $inner) use ($escapedTerm, $matchedNumber): void {
+                $inner->whereRaw("title like ? escape '!'", ["%{$escapedTerm}%"])
+                    ->orWhereRaw("module like ? escape '!'", ["%{$escapedTerm}%"])
+                    ->orWhereRaw("details like ? escape '!'", ["%{$escapedTerm}%"])
+                    ->orWhereRaw("testing_notes like ? escape '!'", ["%{$escapedTerm}%"])
+                    ->orWhereRaw("tester_name like ? escape '!'", ["%{$escapedTerm}%"])
+                    ->orWhereHas('project', fn (Builder $project) => $project->whereRaw("name like ? escape '!'", ["%{$escapedTerm}%"]));
 
                 if ($matchedNumber !== null) {
                     $inner->orWhere('number', $matchedNumber);
                 }
             });
         }
+    }
+
+    private function resolveWorkspaceFilter(Request $request): ?int
+    {
+        $raw = $request->header('X-Workspace-Id');
+        if (! $raw || $raw === 'all' || ! ctype_digit((string) $raw)) {
+            return null;
+        }
+
+        return (int) $raw;
     }
 
     /**

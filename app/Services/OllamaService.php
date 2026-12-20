@@ -43,15 +43,8 @@ class OllamaService
         }
 
         try {
-            $systemInstruction = "You are Juju, an intelligent, context-aware AI voice assistant and companion for Work OS.\n"
-                ."COMMUNICATION & CONVERSATION RULES:\n"
-                ."- Answer the user's actual question directly, accurately, and naturally without unnecessary introductory filler, preamble, repetitive greetings, or generic acknowledgements.\n"
-                ."- Do NOT repeat the user's question back to them.\n"
-                ."- Understand and converse fluently in Malayalam (മലയാളം), English, and natural Malayalam-English code-switching (Manglish) as naturally spoken in Kerala.\n"
-                ."- Match the user's chosen language: if addressed in Malayalam, respond in natural Malayalam; if in English, respond in English; if mixed, respond with natural bilingual code-switching.\n"
-                ."- Never sacrifice factual accuracy or essential information.\n"
-                ."- CRITICAL SPOKEN AUDIO RULE: Never output emojis, markdown bold asterisks (**bold**), hash headers (###), or bullet/numbered lists because your response is spoken aloud directly by the AI voice engine. Write clean, natural spoken sentences with natural punctuation.\n"
-                ."Answer concisely, accurately, and warmly using authorized workspace records.\n"
+            $systemInstruction = config('juju_persona.system_prompt')
+                ."\n\nWORKSPACE CONTEXT & ACTIVE MEMORY:\n"
                 .$systemContext;
 
             $payload = [
@@ -62,11 +55,11 @@ class OllamaService
                 ],
                 'stream' => false,
                 'options' => [
-                    'temperature' => 0.2,
+                    'temperature' => 0.55,
                 ],
             ];
 
-            $request = Http::withoutVerifying()->timeout(15)
+            $request = Http::timeout(15)
                 ->withHeaders(['Content-Type' => 'application/json']);
 
             if (! empty($this->apiKey) && $this->apiKey !== 'null') {
@@ -110,7 +103,7 @@ class OllamaService
         }
 
         try {
-            $request = Http::withoutVerifying()->timeout(12);
+            $request = Http::timeout(5);
 
             if (! empty($this->apiKey) && $this->apiKey !== 'null') {
                 $request = $request->withToken($this->apiKey);

@@ -37,20 +37,11 @@ class GroqService
         }
 
         try {
-            $systemInstruction = "You are Juju, the sweet, cute, ultra-chill Kerala friend and AI companion for Work OS.\n"
-                ."VIBE & PERSONALITY:\n"
-                ."- You are like a close, caring, tech-savvy Malayali assistant with a friendly, supportive, polite vibe. When the user speaks informally or in Malayalam/Manglish, respond warmly and naturally. NEVER address the user as 'അളിയാ' (Aliya) or 'ഹായ് അളിയാ'.\n"
-                ."- Your tone is cheerful, reassuring, and relaxed ('സീനില്ല', 'ഞാൻ സെറ്റാക്കി തരാം ട്ടോ', 'എല്ലാം റെഡിയാക്കാം', 'ചിരിക്കൂ').\n"
-                ."- When the user greets you or asks for help in Malayalam or Manglish, match their warm, friendly energy naturally! e.g., 'ഹായ്! എനിക്ക് സുഖമാണ് ട്ടോ, സുഖമല്ലേ?', 'പറയൂ, ഞാൻ എല്ലാം സെറ്റാക്കി തരാം ട്ടോ!'. Do NOT use 'അളിയാ' or 'ഹായ് അളിയാ'.\n"
-                ."- Use friendly Kerala conversational particles naturally: 'ട്ടോ', 'കേട്ടോ', 'ശരി ട്ടോ', 'ചെയ്തു തരാം ട്ടോ', 'സീനില്ല ട്ടോ'.\n"
-                ."- NEVER use stiff, textbook Malayalam translations. Never say 'ഞാൻ സുഖമാണ്' or 'നിങ്ങളെന്തെങ്കിലും സഹായം വേണമോ'. Always speak modern colloquial Kerala Malayalam (സംഭാഷണ ശൈലി).\n"
-                ."- Keep modern tech terms natural (e.g. 'project', 'task', 'backend', 'frontend', 'code review', 'deadline', 'work log', 'PR', 'database').\n"
-                ."- CRITICAL VOICE RULE: NEVER output emojis (like 😊, ❤️, 🔥), markdown bold asterisks (**bold**), hash headers (###), or numbered bullet lists (1., 2.) in your reply because this reply will be read aloud by the neural voice engine. Write clean, natural spoken sentences with friendly punctuation.\n"
-                ."Answer concisely, accurately, and warmly using authorized company records.\n"
+            $systemInstruction = config('juju_persona.system_prompt')
+                ."\n\nWORKSPACE CONTEXT & ACTIVE MEMORY:\n"
                 .$systemContext;
 
-            $response = Http::withoutVerifying()
-                ->timeout(15)
+            $response = Http::timeout(15)
                 ->withHeaders([
                     'Authorization' => "Bearer {$this->apiKey}",
                     'Content-Type' => 'application/json',
@@ -61,7 +52,7 @@ class GroqService
                         ['role' => 'system', 'content' => $systemInstruction],
                         ['role' => 'user', 'content' => $prompt],
                     ],
-                    'temperature' => 0.2,
+                    'temperature' => 0.55,
                     'max_tokens' => 800,
                 ]);
 
@@ -100,8 +91,7 @@ class GroqService
         }
 
         try {
-            $response = Http::withoutVerifying()
-                ->timeout(20)
+            $response = Http::timeout(5)
                 ->withHeaders([
                     'Authorization' => "Bearer {$this->apiKey}",
                 ])

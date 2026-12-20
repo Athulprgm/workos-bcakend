@@ -412,56 +412,56 @@ class JujuAssistantTest extends TestCase
         ])->assertOk();
 
         $res->assertJsonPath('action_performed', 'wake_word_detected');
-        $this->assertSame('Eda mone! Yes, how can I help you?', $res->json('speak'));
+        $this->assertSame("I'm listening. How can I help?", $res->json('speak'));
 
         // Test Wake up
         $resWake = $this->postJson('/api/juju/chat', [
             'message' => 'wake up',
         ])->assertOk();
         $resWake->assertJsonPath('action_performed', 'wake_word_detected');
-        $this->assertStringContainsString('Eda mone', $resWake->json('reply'));
+        $this->assertStringNotContainsString('Eda mone', $resWake->json('reply'));
 
         // Test "hey juju and wakeup"
         $resHeyAndWake = $this->postJson('/api/juju/chat', [
             'message' => 'hey juju and wakeup',
         ])->assertOk();
         $resHeyAndWake->assertJsonPath('action_performed', 'wake_word_detected');
-        $this->assertStringContainsString('Eda mone', $resHeyAndWake->json('reply'));
+        $this->assertStringNotContainsString('Eda mone', $resHeyAndWake->json('reply'));
 
-        // Test Eda mone friend wake
+        // Test friend wake
         $resEdaMone = $this->postJson('/api/juju/chat', [
             'message' => 'eda mone',
         ])->assertOk();
         $resEdaMone->assertJsonPath('action_performed', 'wake_word_detected');
-        $this->assertStringContainsString('Eda mone', $resEdaMone->json('reply'));
+        $this->assertSame("I'm here. What are we working on?", $resEdaMone->json('reply'));
 
         // Test Wakeup Call
         $resCall = $this->postJson('/api/juju/chat', [
             'message' => 'wakeup call',
         ])->assertOk();
         $resCall->assertJsonPath('action_performed', 'wake_word_detected');
-        $this->assertStringContainsString('wake-up call', $resCall->json('reply'));
+        $this->assertStringContainsString('pending tasks', $resCall->json('reply'));
 
         // Test hyphenated "wake-up call"
         $resHyphenCall = $this->postJson('/api/juju/chat', [
             'message' => 'wake-up call',
         ])->assertOk();
         $resHyphenCall->assertJsonPath('action_performed', 'wake_word_detected');
-        $this->assertStringContainsString('wake-up call', $resHyphenCall->json('reply'));
+        $this->assertStringContainsString('pending tasks', $resHyphenCall->json('reply'));
 
         // Test "give me a wake up call"
         $resGiveCall = $this->postJson('/api/juju/chat', [
             'message' => 'give me a wake up call',
         ])->assertOk();
         $resGiveCall->assertJsonPath('action_performed', 'wake_word_detected');
-        $this->assertStringContainsString('wake-up call', $resGiveCall->json('reply'));
+        $this->assertStringContainsString('pending tasks', $resGiveCall->json('reply'));
 
         // Test "give me a wake-up call"
         $resGiveHyphenCall = $this->postJson('/api/juju/chat', [
             'message' => 'give me a wake-up call',
         ])->assertOk();
         $resGiveHyphenCall->assertJsonPath('action_performed', 'wake_word_detected');
-        $this->assertStringContainsString('wake-up call', $resGiveHyphenCall->json('reply'));
+        $this->assertStringContainsString('pending tasks', $resGiveHyphenCall->json('reply'));
 
         // Test "wake up call" with Siri persona active
         $resSiriCall = $this->postJson('/api/juju/chat', [
@@ -476,7 +476,7 @@ class JujuAssistantTest extends TestCase
             'message' => 'hey juju wakeup call',
         ])->assertOk();
         $resHeyCall->assertJsonPath('action_performed', 'wake_word_detected');
-        $this->assertStringContainsString('wake-up call', $resHeyCall->json('reply'));
+        $this->assertStringContainsString('pending tasks', $resHeyCall->json('reply'));
 
         // Test Malayalam wake up call
         $resMlWakeCall = $this->postJson('/api/juju/chat', [
@@ -491,7 +491,7 @@ class JujuAssistantTest extends TestCase
         ])->assertOk();
 
         $resMl->assertJsonPath('action_performed', 'wake_word_detected');
-        $this->assertSame('എടാ മോനേ! പറയൂ, ഞാൻ എങ്ങനെ സഹായിക്കണം?', $resMl->json('speak'));
+        $this->assertSame('അതെ, പറയൂ. ഞാൻ എങ്ങനെ സഹായിക്കണം?', $resMl->json('speak'));
 
         // Test "hey google"
         $resHeyGoogle = $this->postJson('/api/juju/chat', [

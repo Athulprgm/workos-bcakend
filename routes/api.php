@@ -47,8 +47,6 @@ Route::get('testing/bugs/{bug}/screenshot', [BugController::class, 'screenshot']
     ->middleware('signed:relative')
     ->name('testing.bugs.screenshot');
 
-Route::post('ai/tts', [JujuAssistantController::class, 'textToSpeech'])->name('ai.tts');
-
 Route::prefix('auth')->name('auth.')->group(function () {
     Route::post('register', [AuthController::class, 'register'])->name('register');
 
@@ -120,10 +118,13 @@ Route::middleware(['auth:sanctum', 'tester.scope'])->group(function () {
     });
 
     // Juju AI Assistant & AI Model Configuration
-    Route::post('juju/chat', [JujuAssistantController::class, 'chat'])->name('juju.chat');
-    Route::get('ai/live-token', [JujuAssistantController::class, 'getLiveToken'])->name('ai.live-token');
-    Route::get('ai/status', [JujuAssistantController::class, 'aiStatus'])->name('ai.status');
-    Route::post('ai/config', [JujuAssistantController::class, 'updateAiConfig'])->name('ai.config');
+    Route::post('juju/chat', [JujuAssistantController::class, 'chat'])->middleware('throttle:60,1')->name('juju.chat');
+    Route::post('ai/tts', [JujuAssistantController::class, 'textToSpeech'])->middleware('throttle:30,1')->name('ai.tts');
+    Route::get('ai/live-token', [JujuAssistantController::class, 'getLiveToken'])->middleware('throttle:20,1')->name('ai.live-token');
+    Route::get('ai/status', [JujuAssistantController::class, 'aiStatus'])->middleware('throttle:20,1')->name('ai.status');
+    Route::post('ai/config', [JujuAssistantController::class, 'updateAiConfig'])
+        ->middleware(['super.admin', 'throttle:10,1'])
+        ->name('ai.config');
 
     // AI Long-term Memory & User Preferences (User-Controlled Memory Management)
     Route::get('ai/memories/summary', [AiMemoryController::class, 'summary'])->name('ai.memories.summary');

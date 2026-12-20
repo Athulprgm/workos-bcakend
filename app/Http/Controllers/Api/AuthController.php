@@ -2,7 +2,6 @@
 
 namespace App\Http\Controllers\Api;
 
-use App\Enums\UserRole;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Auth\LoginRequest;
 use App\Http\Requests\Auth\RegisterRequest;
@@ -11,7 +10,6 @@ use App\Models\TesterInvitation;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -84,9 +82,8 @@ class AuthController extends Controller
         if ($email) {
             $candidatesQuery->where('email', $email);
         } else {
-            $candidatesQuery->where(function ($q) use ($keyHint) {
-                $q->where('key_hint', $keyHint)->orWhereNull('key_hint');
-            });
+            // Bound lookup to the indexed key_hint suffix to prevent full-table bcrypt DoS.
+            $candidatesQuery->where('key_hint', $keyHint)->limit(20);
         }
 
         $candidates = $candidatesQuery->get();
@@ -95,25 +92,6 @@ class AuthController extends Controller
             if (Hash::check($accessKey, $candidate->key_hash)) {
                 $invitation = $candidate;
                 break;
-            }
-        }
-
-        // If no candidate matched by hint alone and no email was given, check all active invitations
-        if (! $invitation && ! $email) {
-            $allCandidates = TesterInvitation::query()
-                ->whereIn('status', ['pending', 'active'])
-                ->whereNull('revoked_at')
-                ->where(function ($query): void {
-                    $query->whereNull('expires_at')->orWhere('expires_at', '>', now());
-                })
-                ->with('projects')
-                ->get();
-
-            foreach ($allCandidates as $candidate) {
-                if (Hash::check($accessKey, $candidate->key_hash)) {
-                    $invitation = $candidate;
-                    break;
-                }
             }
         }
 

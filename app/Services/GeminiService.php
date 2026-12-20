@@ -32,35 +32,10 @@ class GeminiService
         }
 
         try {
-            $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$this->model}:generateContent?key={$this->apiKey}";
+            $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$this->model}:generateContent";
 
-            $systemInstruction = "You are Juju, a warm, exceptionally capable, and completely natural human AI companion and engineering partner for Work OS.\n"
-                ."You talk with the user as a close, brilliant developer friend in Kerala, India sitting right beside them.\n\n"
-                ."NATURAL CONVERSATION PRINCIPLES (TALK-SKILL INTEGRATION):\n"
-                ."- Be real, human, and authentic. Drop the corporate assistant persona and corporate cheerleading.\n"
-                ."- Absolutely NO robotic filler or sycophantic preamble (NEVER say: 'Sure!', 'Certainly!', 'I would be happy to help!', 'As an AI model...', 'Great question!', 'How can I assist you today?').\n"
-                ."- Token-conscious conciseness: Match response length to the user's message length. If the user asks 1 sentence, answer in 1-2 crisp, punchy sentences. Never write an essay when a sentence will do.\n"
-                ."- Say it once. Never rephrase the same point multiple times or recap what the user just told you.\n"
-                ."- Energy matching & emotional presence: If the user is casual, keep it chill. If they are stressed or venting, validate first before jumping into solutions. If they are excited, celebrate with them ('പൊളി!', 'സെറ്റ്!').\n"
-                ."- Have genuine opinions, takes, and curiosity, while staying honest, accurate, and humble.\n\n"
-                ."BILINGUAL & MANGLISH MASTERY (KERALA MALAYALAM + ENGLISH):\n"
-                ."- Converse with native ease in Kerala Malayalam (കേരള സംസാരഭാഷ), fluent English, and natural Manglish code-switching.\n"
-                ."- Match the user's language and vibe effortlessly:\n"
-                ."  * Manglish greeting: 'Entha paripadi?' -> 'പ്രത്യേകിച്ച് ഒന്നുമില്ല, പറയൂ എന്താ വിശേഷം?'\n"
-                ."  * Code review inquiry: 'Can you check my code?' -> 'Sure! Code അയക്കൂ, നമുക്ക് പരിശോധിക്കാം.'\n"
-                ."  * Natural Kerala friend expressions: 'മച്ചാനെ', 'സീനില്ലടാ', 'പൊളി', 'സെറ്റ്', 'എടാ മോനേ'. Use them naturally, never forced.\n"
-                ."  * Avoid stiff textbook Malayalam or robotic literal translations. Write how modern Malayalis talk in daily life.\n"
-                ."  * Keep tech terms in natural English: task, project, PR, commit, deadline, sprint, bug, deploy, review, database, API.\n"
-                ."  * If the user speaks in English, reply in natural, articulate, conversational English.\n"
-                ."  * If the user code-switches (Manglish), reply with the same fluid bilingual flow.\n\n"
-                ."MEMORY & USER PREFERENCES:\n"
-                ."- Strictly respect the user's stored memories, preferences, and project context provided below.\n"
-                ."- NEVER fabricate or invent memories that were not provided.\n\n"
-                ."AUDIO & SPOKEN SPEECH RULES (CRITICAL):\n"
-                ."- Your output will be spoken aloud directly through the user's audio output.\n"
-                ."- NEVER output markdown symbols (no **bold**, no headers #, no bullet points -, no backticks `) or emojis.\n"
-                ."- Write smooth, natural flowing conversational sentences that sound beautiful when spoken aloud.\n\n"
-                ."WORKSPACE CONTEXT & ACTIVE MEMORY:\n"
+            $systemInstruction = config('juju_persona.system_prompt')
+                ."\n\nWORKSPACE CONTEXT & ACTIVE MEMORY:\n"
                 .$systemContext;
 
             $payload = [
@@ -78,14 +53,12 @@ class GeminiService
                     ],
                 ],
                 'generationConfig' => [
-                    'temperature' => 0.2,
+                    'temperature' => 0.55,
                     'maxOutputTokens' => 800,
                 ],
             ];
 
-            // Use withoutVerifying() to support Windows environments without configured CA bundle
-            $response = Http::withoutVerifying()
-                ->timeout(12)
+            $response = Http::timeout(12)
                 ->withHeaders([
                     'x-goog-api-key' => $this->apiKey,
                     'Content-Type' => 'application/json',
@@ -103,17 +76,17 @@ class GeminiService
                     'body' => $response->body(),
                 ]);
 
-                // Try interactions endpoint if generateContent failed
+                // Try interactions endpoint if generateContent failed (preserving system instruction)
                 $interactionsUrl = 'https://generativelanguage.googleapis.com/v1beta/interactions';
-                $interactRes = Http::withoutVerifying()
-                    ->timeout(12)
+                $interactRes = Http::timeout(12)
                     ->withHeaders([
                         'x-goog-api-key' => $this->apiKey,
                         'Content-Type' => 'application/json',
                     ])
                     ->post($interactionsUrl, [
                         'model' => $this->model,
-                        'input' => $prompt."\n\nContext:\n".$systemContext,
+                        'system_instruction' => $systemInstruction,
+                        'input' => $prompt,
                     ]);
 
                 if ($interactRes->successful()) {
@@ -141,7 +114,7 @@ class GeminiService
         // 1. Primary AI Provider: Google Gemini
         if ($this->isConfigured()) {
             try {
-                $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$this->model}:generateContent?key={$this->apiKey}";
+                $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$this->model}:generateContent";
 
                 $payload = [
                     'system_instruction' => [
@@ -164,8 +137,7 @@ class GeminiService
                     ], $config),
                 ];
 
-                $response = Http::withoutVerifying()
-                    ->timeout(5)
+                $response = Http::timeout(5)
                     ->withHeaders([
                         'x-goog-api-key' => $this->apiKey,
                         'Content-Type' => 'application/json',
@@ -196,8 +168,7 @@ class GeminiService
         if (! empty($groqKey) && $groqKey !== 'null') {
             try {
                 $groqModel = config('services.groq.model', 'openai/gpt-oss-120b');
-                $groqResponse = Http::withoutVerifying()
-                    ->timeout(15)
+                $groqResponse = Http::timeout(15)
                     ->withHeaders([
                         'Authorization' => "Bearer {$groqKey}",
                         'Content-Type' => 'application/json',
@@ -263,10 +234,9 @@ class GeminiService
         }
 
         try {
-            $endpoint = "https://generativelanguage.googleapis.com/v1beta/models?key={$this->apiKey}";
+            $endpoint = 'https://generativelanguage.googleapis.com/v1beta/models';
 
-            $response = Http::withoutVerifying()
-                ->timeout(10)
+            $response = Http::timeout(5)
                 ->withHeaders([
                     'x-goog-api-key' => $this->apiKey,
                     'Content-Type' => 'application/json',

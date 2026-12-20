@@ -6,12 +6,14 @@ use App\Http\Controllers\Controller;
 use App\Models\Project;
 use App\Models\TestActivity;
 use App\Models\TestBuild;
-use App\Models\TestModuleResult;
 use App\Models\TesterInvitation;
+use App\Models\TestModuleResult;
 use App\Models\User;
+use App\Services\TestBuildStatusService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
@@ -107,7 +109,26 @@ class TestBuildController extends Controller
         $testerInvitation = isset($data['tester_id'])
             ? $this->assertAssignedTester((int) $data['tester_id'], (int) $request->user()->id)
             : null;
-        if (in_array(false, $data['readiness_checklist'], true) || in_array(0, $data['readiness_checklist'], true)) {
+        $modules = array_values(array_map(fn (string $m): string => trim($m), $data['modules']));
+        $normalizedModules = array_map(fn (string $m): string => Str::lower($m), $modules);
+        if (count($normalizedModules) !== count(array_unique($normalizedModules))) {
+            throw ValidationException::withMessages(['modules' => 'Module names must be unique (case-insensitive).']);
+        }
+        $data['modules'] = $modules;
+
+        if (! empty($data['credentials'])) {
+            foreach ($data['credentials'] as $idx => $cred) {
+                $credModule = isset($cred['module']) ? trim((string) $cred['module']) : '';
+                if ($credModule !== '' && ! in_array(Str::lower($credModule), $normalizedModules, true)) {
+                    throw ValidationException::withMessages([
+                        "credentials.{$idx}.module" => "Credential module \"{$credModule}\" does not match any declared build module.",
+                    ]);
+                }
+            }
+        }
+
+        if (empty($data['readiness_checklist']['deployment']) || empty($data['readiness_checklist']['login'])
+            || in_array(false, $data['readiness_checklist'], true) || in_array(0, $data['readiness_checklist'], true)) {
             throw ValidationException::withMessages(['readiness_checklist' => 'Complete every readiness check before sending to QA.']);
         }
 
@@ -178,18 +199,25 @@ class TestBuildController extends Controller
         return response()->json(['data' => $this->serialize($build->fresh()->load(['project:id,name', 'tester:id,name,email', 'modules', 'activities.user:id,name']))]);
     }
 
-    public function destroy(Request $request, TestBuild $build): \Illuminate\Http\Response
+    public function destroy(Request $request, TestBuild $build): Response
     {
         $this->authorizeBuildManagement($request->user(), $build);
-        $project = $build->project;
-        $wasLastPassedBuild = $build->status === 'qa_passed'
-            && ! TestBuild::query()->where('project_id', $project->id)->where('status', 'qa_passed')->whereKeyNot($build->id)->exists();
 
-        $build->delete();
+        DB::transaction(function () use ($build): void {
+            $project = Project::query()->whereKey($build->project_id)->lockForUpdate()->first();
+            $wasLastPassedBuild = $build->status === 'qa_passed'
+                && ! TestBuild::query()
+                    ->where('project_id', $build->project_id)
+                    ->where('status', 'qa_passed')
+                    ->whereKeyNot($build->id)
+                    ->exists();
 
-        if ($wasLastPassedBuild && $project->status?->value === 'ready_for_delivery') {
-            $project->update(['status' => 'completed']);
-        }
+            $build->delete();
+
+            if ($wasLastPassedBuild && $project && $project->status?->value === 'ready_for_delivery') {
+                $project->update(['status' => 'completed']);
+            }
+        });
 
         return response()->noContent();
     }
@@ -215,28 +243,30 @@ class TestBuildController extends Controller
             ->header('Pragma', 'no-cache');
     }
 
-    public function updateModule(Request $request, TestBuild $build, string $module): JsonResponse
+    public function updateModule(Request $request, TestBuild $build, string $module, TestBuildStatusService $statusService): JsonResponse
     {
         $this->authorizeBuild($request->user(), $build);
+        if ($build->status === 'qa_passed') {
+            throw ValidationException::withMessages([
+                'status' => 'This build has already passed QA and is locked.',
+            ]);
+        }
         $data = $request->validate(['status' => ['required', Rule::in(self::MODULE_STATES)], 'notes' => ['nullable', 'string', 'max:10000']]);
         $result = $build->modules()->where('module', $module)->firstOrFail();
         $previousStatus = $result->status;
-        $result->update([
-            'status' => $data['status'],
-            'notes' => array_key_exists('notes', $data) ? $data['notes'] : $result->notes,
-            'updated_by' => $request->user()->id,
-            'tested_at' => $data['status'] === 'not_tested' ? null : now(),
-        ]);
-        if ($data['status'] === 'testing' && $build->status === 'ready_for_qa') {
-            $build->update(['status' => 'testing']);
-        } elseif ($data['status'] === 'testing' && in_array($build->status, ['ready_for_retest', 'changes_required'], true)) {
-            $build->update(['status' => 'retesting']);
-        } elseif (in_array($data['status'], ['failed', 'blocked'], true)) {
-            $build->update(['status' => 'changes_required']);
-        }
-        TestActivity::create(['test_build_id' => $build->id, 'user_id' => $request->user()->id,
-            'event' => 'module_'.$data['status'], 'subject' => $module,
-            'details' => ['from' => $previousStatus, 'to' => $data['status']]]);
+
+        DB::transaction(function () use ($build, $result, $data, $previousStatus, $module, $request, $statusService): void {
+            $result->update([
+                'status' => $data['status'],
+                'notes' => array_key_exists('notes', $data) ? $data['notes'] : $result->notes,
+                'updated_by' => $request->user()->id,
+                'tested_at' => $data['status'] === 'not_tested' ? null : now(),
+            ]);
+            $statusService->recalculate($build);
+            TestActivity::create(['test_build_id' => $build->id, 'user_id' => $request->user()->id,
+                'event' => 'module_'.$data['status'], 'subject' => $module,
+                'details' => ['from' => $previousStatus, 'to' => $data['status']]]);
+        });
 
         return response()->json(['data' => $this->serialize($build->fresh()->load(['project:id,name', 'tester:id,name,email', 'modules', 'activities.user:id,name']))]);
     }
@@ -321,7 +351,15 @@ class TestBuildController extends Controller
             'qa_notes' => $build->qa_notes, 'passed_at' => $build->passed_at?->toIso8601String(),
             'passed_by' => $build->passer?->name, 'created_at' => $build->created_at?->toIso8601String(),
             'issues' => $build->relationLoaded('bugs') ? $build->bugs->map(fn ($bug): array => [
-                'id' => $bug->id, 'title' => $bug->title, 'status' => $bug->status?->value, 'priority' => $bug->priority?->value,
+                'id' => $bug->id,
+                'bug_id' => $bug->reference(),
+                'number' => $bug->number,
+                'title' => $bug->title,
+                'module' => $bug->module,
+                'details' => $bug->details,
+                'status' => $bug->status?->value,
+                'priority' => $bug->priority?->value,
+                'created_at' => $bug->created_at?->toIso8601String(),
             ])->values() : [],
             'activity' => $build->relationLoaded('activities') ? $build->activities->map(fn ($activity): array => [
                 'id' => $activity->id, 'event' => $activity->event, 'subject' => $activity->subject,
