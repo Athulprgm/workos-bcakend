@@ -11,6 +11,7 @@ use App\Models\TestBuild;
 use App\Services\GeminiService;
 use App\Services\GroqService;
 use App\Services\OllamaService;
+use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -27,8 +28,11 @@ class TestingFixPromptController extends Controller
         $data = $request->validate([
             'project_id' => ['nullable', 'integer', 'exists:projects,id'],
             'test_build_id' => ['nullable', 'integer', 'exists:test_builds,id'],
+            'bug_date' => ['nullable', 'date_format:Y-m-d'],
+            'timezone' => ['nullable', 'string', 'timezone:all'],
             'include_closed' => ['nullable', 'boolean'],
             'include_passed_modules' => ['nullable', 'boolean'],
+            'include_date_modules' => ['nullable', 'boolean'],
             'extra_context' => ['nullable', 'string', 'max:8000'],
             'use_ai' => ['nullable', 'boolean'],
             'tone' => ['nullable', 'string', Rule::in(['principal', 'concise', 'step_by_step'])],
@@ -52,8 +56,21 @@ class TestingFixPromptController extends Controller
             $project ??= $build->project;
         }
 
+        $bugDate = ! empty($data['bug_date']) ? (string) $data['bug_date'] : null;
+        $timezone = ! empty($data['timezone']) ? (string) $data['timezone'] : (string) config('app.timezone', 'UTC');
+        $dbTimezone = (string) config('app.timezone', 'UTC');
+        $dateStart = null;
+        $dateEndExclusive = null;
+
+        if ($bugDate !== null) {
+            $localStart = Carbon::createFromFormat('!Y-m-d', $bugDate, $timezone)->startOfDay();
+            $dateStart = $localStart->copy()->setTimezone($dbTimezone)->toDateTimeString();
+            $dateEndExclusive = $localStart->copy()->addDay()->startOfDay()->setTimezone($dbTimezone)->toDateTimeString();
+        }
+
         $includeClosed = (bool) ($data['include_closed'] ?? false);
         $includePassedModules = (bool) ($data['include_passed_modules'] ?? false);
+        $includeDateModules = (bool) ($data['include_date_modules'] ?? false);
         $extraContext = trim((string) ($data['extra_context'] ?? ''));
         $useAi = array_key_exists('use_ai', $data) ? (bool) $data['use_ai'] : true;
         $tone = $data['tone'] ?? 'principal';
@@ -66,40 +83,61 @@ class TestingFixPromptController extends Controller
             ->when($project, fn (Builder $q) => $q->where('project_id', $project->id))
             ->when($build, fn (Builder $q) => $q->where('test_build_id', $build->id))
             ->when(! $project && ! $build && $workspaceId !== null, fn (Builder $q) => $q->where('workspace_id', $workspaceId))
+            ->when(
+                $dateStart !== null && $dateEndExclusive !== null,
+                fn (Builder $q) => $q->where('created_at', '>=', $dateStart)->where('created_at', '<', $dateEndExclusive)
+            )
             ->when(! $includeClosed, fn (Builder $q) => $q->where('status', '!=', BugStatus::Closed->value))
             ->orderByRaw("case priority when 'critical' then 4 when 'high' then 3 when 'medium' then 2 else 1 end desc")
             ->orderByDesc('id')
             ->limit(80)
             ->get();
 
-        $builds = $build
-            ? collect([$build])
-            : TestBuild::query()
-                ->with(['project:id,name', 'modules'])
-                ->whereHas('project', function (Builder $q) use ($user, $project, $workspaceId): void {
-                    $q->where('user_id', $user->id)
-                        ->when($project, fn (Builder $pq) => $pq->whereKey($project->id))
-                        ->when(! $project && $workspaceId !== null, fn (Builder $pq) => $pq->where('workspace_id', $workspaceId));
-                })
-                ->whereIn('status', ['changes_required', 'ready_for_retest', 'retesting', 'testing', 'ready_for_qa'])
-                ->latest('id')
-                ->limit(15)
-                ->get();
-
+        // When a specific testing date is chosen, default to bugs added on that date only.
+        $shouldIncludeModules = $bugDate === null || $includeDateModules;
+        $builds = collect();
         $flaggedModules = collect();
-        foreach ($builds as $candidateBuild) {
-            foreach ($candidateBuild->modules as $mod) {
-                $isFlagged = in_array($mod->status, ['failed', 'blocked'], true);
-                if ($isFlagged || ($includePassedModules && $mod->status === 'passed')) {
-                    $flaggedModules->push([
-                        'build_id' => $candidateBuild->id,
-                        'version' => $candidateBuild->version,
-                        'environment' => $candidateBuild->environment,
-                        'project' => $candidateBuild->project?->name,
-                        'module' => $mod->module,
-                        'status' => $mod->status,
-                        'notes' => $mod->notes,
-                    ]);
+
+        if ($shouldIncludeModules) {
+            $builds = $build
+                ? collect([$build])
+                : TestBuild::query()
+                    ->with(['project:id,name', 'modules'])
+                    ->whereHas('project', function (Builder $q) use ($user, $project, $workspaceId): void {
+                        $q->where('user_id', $user->id)
+                            ->when($project, fn (Builder $pq) => $pq->whereKey($project->id))
+                            ->when(! $project && $workspaceId !== null, fn (Builder $pq) => $pq->where('workspace_id', $workspaceId));
+                    })
+                    ->whereIn('status', ['changes_required', 'ready_for_retest', 'retesting', 'testing', 'ready_for_qa'])
+                    ->latest('id')
+                    ->limit(15)
+                    ->get();
+
+            foreach ($builds as $candidateBuild) {
+                foreach ($candidateBuild->modules as $mod) {
+                    if ($dateStart !== null && $dateEndExclusive !== null) {
+                        if (! $mod->tested_at) {
+                            continue;
+                        }
+                        $testedAtDb = $mod->tested_at->copy()->setTimezone($dbTimezone)->toDateTimeString();
+                        if ($testedAtDb < $dateStart || $testedAtDb >= $dateEndExclusive) {
+                            continue;
+                        }
+                    }
+
+                    $isFlagged = in_array($mod->status, ['failed', 'blocked'], true);
+                    if ($isFlagged || ($includePassedModules && $mod->status === 'passed')) {
+                        $flaggedModules->push([
+                            'build_id' => $candidateBuild->id,
+                            'version' => $candidateBuild->version,
+                            'environment' => $candidateBuild->environment,
+                            'project' => $candidateBuild->project?->name,
+                            'module' => $mod->module,
+                            'status' => $mod->status,
+                            'notes' => $mod->notes,
+                            'tested_at' => $mod->tested_at?->toIso8601String(),
+                        ]);
+                    }
                 }
             }
         }
@@ -125,6 +163,7 @@ class TestingFixPromptController extends Controller
             'testing_notes' => $bug->testing_notes,
             'has_screenshot' => (bool) $bug->screenshot_path,
             'reporter' => $bug->displayTesterName(),
+            'created_at' => $bug->created_at?->toIso8601String(),
             'type' => 'bug',
         ])->values()->concat(
             $flaggedModules->map(fn (array $mod): array => [
@@ -139,6 +178,7 @@ class TestingFixPromptController extends Controller
                 'testing_notes' => null,
                 'has_screenshot' => false,
                 'reporter' => null,
+                'created_at' => $mod['tested_at'] ?? null,
                 'type' => 'module',
             ])
         )->values();
@@ -150,7 +190,10 @@ class TestingFixPromptController extends Controller
             $flaggedModules,
             $extraContext,
             $tone,
-            $summary
+            $summary,
+            $bugDate,
+            $timezone,
+            $includeDateModules
         );
 
         $engine = 'structured_local';
@@ -172,6 +215,9 @@ class TestingFixPromptController extends Controller
                 'engine' => $engine,
                 'ai_enhanced' => $aiEnhanced,
                 'tone' => $tone,
+                'bug_date' => $bugDate,
+                'timezone' => $timezone,
+                'include_date_modules' => $includeDateModules,
                 'project' => $project ? ['id' => $project->id, 'name' => $project->name] : null,
                 'build' => $build ? [
                     'id' => $build->id,
@@ -200,7 +246,10 @@ class TestingFixPromptController extends Controller
         Collection $flaggedModules,
         string $extraContext,
         string $tone,
-        array $summary
+        array $summary,
+        ?string $bugDate = null,
+        string $timezone = 'UTC',
+        bool $includeDateModules = false
     ): string {
         $scopeParts = [];
         if ($project) {
@@ -210,6 +259,10 @@ class TestingFixPromptController extends Controller
         }
         if ($build) {
             $scopeParts[] = "Build: {$build->version} ({$build->environment}, status: {$build->status})";
+        }
+        if ($bugDate !== null) {
+            $dateMode = $includeDateModules ? 'bugs added & modules tested on this date' : 'bugs added on this date only';
+            $scopeParts[] = "Date: {$bugDate} ({$dateMode}, {$timezone})";
         }
         $scopeLine = implode(' | ', $scopeParts);
 
@@ -267,10 +320,13 @@ class TestingFixPromptController extends Controller
                 $status = strtoupper(str_replace('_', ' ', $bug->status?->value ?? 'open'));
                 $modLabel = $bug->module ? " · Module: `{$bug->module}`" : '';
                 $projLabel = $bug->project?->name ? " · Project: {$bug->project->name}" : '';
+                $addedLabel = $bug->created_at
+                    ? ' · Added: '.$bug->created_at->copy()->setTimezone($timezone)->format('Y-m-d H:i')
+                    : '';
                 $shotLabel = $bug->screenshot_path ? ' · Screenshot attached in WorkOS' : '';
 
                 $lines[] = "### {$num}. {$bug->reference()} — {$bug->title}";
-                $lines[] = "- **Priority:** {$priority} · **Status:** {$status}{$projLabel}{$modLabel}{$shotLabel}";
+                $lines[] = "- **Priority:** {$priority} · **Status:** {$status}{$projLabel}{$modLabel}{$addedLabel}{$shotLabel}";
                 if ($bug->details) {
                     $lines[] = '- **Reported Details / Steps:** '.$this->compactText($bug->details, 900);
                 }
@@ -305,7 +361,9 @@ class TestingFixPromptController extends Controller
         if ($bugs->isEmpty() && $flaggedModules->isEmpty() && $extraContext === '') {
             $lines[] = '## Current QA Findings';
             $lines[] = '';
-            $lines[] = 'No open bugs or failed/blocked test modules were found for the selected filter. Perform a proactive quality pass covering authorization boundaries, validation edge cases, error handling, responsive layout/contrast (Light & Dark mode), and end-to-end test coverage.';
+            $lines[] = $bugDate !== null
+                ? "No matching bugs were added on {$bugDate} ({$timezone}) for the selected filter."
+                : 'No open bugs or failed/blocked test modules were found for the selected filter. Perform a proactive quality pass covering authorization boundaries, validation edge cases, error handling, responsive layout/contrast (Light & Dark mode), and end-to-end test coverage.';
             $lines[] = '';
         }
 

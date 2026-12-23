@@ -8,6 +8,7 @@ use App\Enums\UserRole;
 use App\Models\Bug;
 use App\Models\Project;
 use App\Models\TestBuild;
+use App\Models\TestModuleResult;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
@@ -285,5 +286,126 @@ class SecurityAndWorkflowRegressionTest extends TestCase
         $tester = User::factory()->create(['role' => UserRole::Tester->value]);
         Sanctum::actingAs($tester);
         $this->postJson('/api/testing/fix-prompt', [])->assertForbidden();
+    }
+
+    public function test_fix_prompt_filters_bugs_by_selected_date_and_timezone(): void
+    {
+        $owner = User::factory()->create();
+        $project = Project::factory()->for($owner)->create([
+            'name' => 'Timezone QA',
+            'status' => ProjectStatus::Completed,
+        ]);
+
+        Sanctum::actingAs($owner);
+        $buildId = $this->postJson("/api/projects/{$project->id}/test-builds", [
+            'version' => 'v4.0',
+            'environment' => 'staging',
+            'priority' => 'high',
+            'links' => [['name' => 'App', 'type' => 'website', 'url' => 'https://staging.example.com']],
+            'modules' => ['Checkout', 'Auth'],
+            'instructions' => 'Verify checkout and auth.',
+            'readiness_checklist' => ['deployment' => true, 'login' => true],
+        ])->assertCreated()->json('data.id');
+
+        // Mark Checkout failed on 2026-12-20, Auth failed on 2026-12-23 IST.
+        $this->patchJson("/api/test-builds/{$buildId}/modules/Checkout", [
+            'status' => 'failed',
+            'notes' => 'Old module failure from Dec 20.',
+        ])->assertOk();
+        TestModuleResult::query()
+            ->where('test_build_id', $buildId)
+            ->where('module', 'Checkout')
+            ->update(['tested_at' => '2026-12-20 10:00:00']);
+
+        $this->patchJson("/api/test-builds/{$buildId}/modules/Auth", [
+            'status' => 'failed',
+            'notes' => 'Auth failure tested on Dec 23 IST.',
+        ])->assertOk();
+        TestModuleResult::query()
+            ->where('test_build_id', $buildId)
+            ->where('module', 'Auth')
+            ->update(['tested_at' => '2026-12-22 21:00:00']); // 2026-12-23 02:30 IST
+
+        $oldBug = Bug::create([
+            'workspace_id' => $project->workspace_id,
+            'project_id' => $project->id,
+            'test_build_id' => $buildId,
+            'number' => 1,
+            'title' => 'Old bug from Dec 21',
+            'priority' => 'high',
+            'status' => BugStatus::Open->value,
+            'created_by' => $owner->id,
+        ]);
+        $oldBug->forceFill(['created_at' => '2026-12-21 12:00:00'])->saveQuietly();
+
+        $istMidnightBug = Bug::create([
+            'workspace_id' => $project->workspace_id,
+            'project_id' => $project->id,
+            'test_build_id' => $buildId,
+            'number' => 2,
+            'title' => 'Early morning IST bug on Dec 23',
+            'priority' => 'critical',
+            'status' => BugStatus::Open->value,
+            'created_by' => $owner->id,
+        ]);
+        // 2026-12-22 20:30:00 UTC === 2026-12-23 02:00:00 Asia/Kolkata
+        $istMidnightBug->forceFill(['created_at' => '2026-12-22 20:30:00'])->saveQuietly();
+
+        // Validation guards
+        $this->postJson('/api/testing/fix-prompt', [
+            'bug_date' => '23-12-2026',
+            'timezone' => 'Asia/Kolkata',
+            'use_ai' => false,
+        ])->assertUnprocessable()->assertJsonValidationErrors('bug_date');
+
+        $this->postJson('/api/testing/fix-prompt', [
+            'bug_date' => '2026-12-23',
+            'timezone' => 'Not/A_Zone',
+            'use_ai' => false,
+        ])->assertUnprocessable()->assertJsonValidationErrors('timezone');
+
+        // Default date filter: ONLY bugs added on 2026-12-23 IST, no build modules.
+        $res = $this->postJson('/api/testing/fix-prompt', [
+            'project_id' => $project->id,
+            'bug_date' => '2026-12-23',
+            'timezone' => 'Asia/Kolkata',
+            'use_ai' => false,
+        ])->assertOk();
+
+        $res->assertJsonPath('data.bug_date', '2026-12-23');
+        $res->assertJsonPath('data.timezone', 'Asia/Kolkata');
+        $res->assertJsonPath('data.summary.bug_count', 1);
+        $res->assertJsonPath('data.summary.failed_modules', 0);
+        $prompt = (string) $res->json('data.prompt');
+        $this->assertStringContainsString('Early morning IST bug on Dec 23', $prompt);
+        $this->assertStringNotContainsString('Old bug from Dec 21', $prompt);
+        $this->assertStringNotContainsString('Old module failure from Dec 20.', $prompt);
+        $this->assertStringNotContainsString('Auth failure tested on Dec 23 IST.', $prompt);
+
+        // Opt-in include_date_modules: includes ONLY Auth tested on Dec 23 IST, NOT Checkout from Dec 20.
+        $withModules = $this->postJson('/api/testing/fix-prompt', [
+            'project_id' => $project->id,
+            'bug_date' => '2026-12-23',
+            'timezone' => 'Asia/Kolkata',
+            'include_date_modules' => true,
+            'use_ai' => false,
+        ])->assertOk();
+
+        $withModules->assertJsonPath('data.summary.bug_count', 1);
+        $withModules->assertJsonPath('data.summary.failed_modules', 1);
+        $modPrompt = (string) $withModules->json('data.prompt');
+        $this->assertStringContainsString('Auth failure tested on Dec 23 IST.', $modPrompt);
+        $this->assertStringNotContainsString('Old module failure from Dec 20.', $modPrompt);
+
+        // Empty date gives a clean no-bugs message.
+        $empty = $this->postJson('/api/testing/fix-prompt', [
+            'project_id' => $project->id,
+            'bug_date' => '2026-12-25',
+            'timezone' => 'Asia/Kolkata',
+            'use_ai' => false,
+        ])->assertOk();
+
+        $empty->assertJsonPath('data.summary.bug_count', 0);
+        $this->assertStringContainsString('No matching bugs were added on 2026-12-25', (string) $empty->json('data.prompt'));
     }
 }
