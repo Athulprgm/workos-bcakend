@@ -29,7 +29,7 @@ class TestingFixPromptController extends Controller
             'project_id' => ['nullable', 'integer', 'exists:projects,id'],
             'test_build_id' => ['nullable', 'integer', 'exists:test_builds,id'],
             'bug_date' => ['nullable', 'date_format:Y-m-d'],
-            'timezone' => ['nullable', 'string', 'timezone:all'],
+            'timezone' => ['nullable', 'string', 'timezone:all_with_bc'],
             'include_closed' => ['nullable', 'boolean'],
             'include_passed_modules' => ['nullable', 'boolean'],
             'include_date_modules' => ['nullable', 'boolean'],

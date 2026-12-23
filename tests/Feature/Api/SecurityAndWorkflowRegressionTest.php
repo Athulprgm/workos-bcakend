@@ -364,6 +364,15 @@ class SecurityAndWorkflowRegressionTest extends TestCase
             'use_ai' => false,
         ])->assertUnprocessable()->assertJsonValidationErrors('timezone');
 
+        // Legacy browser IANA alias (e.g. Chrome/Node on Windows reporting Asia/Calcutta) must be accepted.
+        $legacyTzRes = $this->postJson('/api/testing/fix-prompt', [
+            'project_id' => $project->id,
+            'bug_date' => '2026-12-23',
+            'timezone' => 'Asia/Calcutta',
+            'use_ai' => false,
+        ])->assertOk();
+        $legacyTzRes->assertJsonPath('data.summary.bug_count', 1);
+
         // Default date filter: ONLY bugs added on 2026-12-23 IST, no build modules.
         $res = $this->postJson('/api/testing/fix-prompt', [
             'project_id' => $project->id,
